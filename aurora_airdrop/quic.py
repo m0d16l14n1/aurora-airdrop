@@ -224,8 +224,14 @@ class _H3Client(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
         self._resp: dict[int, tuple[list, bytearray]] = {}
 
     def quic_event_received(self, event: "QuicEvent") -> None:
+        if isinstance(event, ProtocolNegotiated):
+            LOG.info("HTTP/3 client: ALPN %r", event.alpn_protocol)
+        elif isinstance(event, HandshakeCompleted):
+            LOG.info("HTTP/3 client: handshake done (ALPN %r, resumed %s)", event.alpn_protocol,
+                     event.session_resumed)
         if isinstance(event, ConnectionTerminated):
-            LOG.info("QUIC closed by the peer: error %s %r", event.error_code, event.reason_phrase)
+            LOG.info("QUIC closed by the peer: error %s frame %s %r", event.error_code,
+                     event.frame_type, event.reason_phrase)
             for fut in self._waiters.values():
                 if not fut.done():
                     fut.set_exception(ConnectionError(f"QUIC closed: {event.reason_phrase!r}"))
@@ -307,15 +313,20 @@ class H3Session:
         config.server_name = "aurora"
         self._cm = _quic_connect(self.host, self.port, configuration=config,
                                  create_protocol=_H3Client, wait_connected=True)
-        self._client = await self._cm.__aenter__()
+        LOG.info("HTTP/3 connecting to [%s]:%d", self.ipv6, self.port)
+        try:
+            self._client = await self._cm.__aenter__()
+        except BaseException as exc:
+            LOG.warning("HTTP/3 connect to [%s]:%d failed: %r", self.ipv6, self.port, exc)
+            raise
         LOG.info("HTTP/3 connected to [%s]:%d", self.ipv6, self.port)
 
     def post(self, path: str, body: bytes, headers: dict, timeout: float) -> tuple[int, dict, bytes]:
         assert self._client is not None
         status, hdrs, data = self._call(
             self._client.request(path, body, headers, authority=f"[{self.ipv6}]:{self.port}"), timeout)
-        LOG.info("HTTP/3 %s: %d, %d bytes, headers %s", path, status, len(data),
-                 {k: v for k, v in hdrs.items() if not k.startswith(":")})
+        LOG.info("HTTP/3 %s: %d, %d bytes, headers %s, first bytes %s", path, status, len(data),
+                 {k: v for k, v in hdrs.items() if not k.startswith(":")}, data[:48].hex())
         return status, hdrs, data
 
     def close(self) -> None:
