@@ -478,16 +478,20 @@ def ensure_peer_neighbor(
     ipv6: str,
     mac: Optional[str] = None,
     debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri"),
+    register: bool = True,
 ) -> Optional[str]:
-    """Register an AWDL peer MAC and pre-seed its IPv6 neighbor cache entry.
+    """Pre-seed an AWDL peer's IPv6 neighbor entry (and with register, add the peer to the driver).
 
-    Seeding the neighbor table prevents IPv6 NDP Solicitation stalls across
-    AWDL channel-hopping slots when the peer uses an EUI-64 link-local address.
+    A Mac does not answer our neighbor solicitations: without the entry its SYNs to us
+    get no SYN-ACK (178 SYNs, 80 unanswered solicitations in one J815 run). The entry is
+    permanent, so it does not age back into solicitations; it maps the EUI-64 address
+    Apple peers use on AWDL to its MAC.
     """
     resolved_mac = mac.lower() if mac else ipv6_eui64_to_mac(ipv6)
     if not resolved_mac:
         return None
-    add_awdl_peer(resolved_mac, debugfs_root=debugfs_root)
+    if register:
+        add_awdl_peer(resolved_mac, debugfs_root=debugfs_root)
     addr = ipv6.split("%", 1)[0].strip()
     try:
         subprocess.run(
@@ -502,7 +506,7 @@ def ensure_peer_neighbor(
                 "dev",
                 ifname,
                 "nud",
-                "reachable",
+                "permanent",
             ],
             capture_output=True,
             text=True,

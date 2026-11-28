@@ -29,6 +29,7 @@ from aurora_airdrop.awdl import (
     build_airdrop_service_tlvs,
     clear_awdl_service_tlvs,
     decode_awdl_dns_name,
+    ensure_peer_neighbor,
     ipv6_eui64_to_mac,
     mac_to_eui64_link_local,
     parse_awdl_services,
@@ -58,6 +59,8 @@ from aurora_airdrop.mdns import (
     DEFAULT_AIRDROP_FLAGS,
     TYPE_AAAA,
     TYPE_SRV,
+    TYPE_TXT,
+    LinkLocalMdns,
     build_ptr_query,
     build_record_query,
     build_service_announcement,
@@ -123,6 +126,21 @@ class TestBleWake(unittest.TestCase):
 
 
 class TestAwdlAddress(unittest.TestCase):
+    def test_peer_neighbor_permanent_without_register(self) -> None:
+        ok = SimpleNamespace(returncode=0, stderr="")
+        with mock.patch("aurora_airdrop.awdl.subprocess.run", return_value=ok) as run, \
+                mock.patch("aurora_airdrop.awdl.add_awdl_peer") as add:
+            mac = ensure_peer_neighbor("awdl0", "fe80::200:5eff:fe00:3%awdl0", register=False)
+        self.assertEqual(mac, "00:00:5e:00:00:03")
+        add.assert_not_called()
+        args = run.call_args.args[0]
+        self.assertEqual(args[:5], ["ip", "-6", "neigh", "replace", "fe80::200:5eff:fe00:3"])
+        self.assertEqual(args[-2:], ["nud", "permanent"])
+        with mock.patch("aurora_airdrop.awdl.subprocess.run", return_value=ok), \
+                mock.patch("aurora_airdrop.awdl.add_awdl_peer") as add:
+            ensure_peer_neighbor("awdl0", "fe80::200:5eff:fe00:3")
+        add.assert_called_once()
+
     def test_bring_interface_down(self) -> None:
         ok = SimpleNamespace(returncode=0, stderr="")
         with mock.patch("aurora_airdrop.awdl.subprocess.run", return_value=ok) as run:
@@ -255,6 +273,28 @@ class TestMdns(unittest.TestCase):
         self.assertEqual(peer.ipv6, "fe80::11:22ff:fe33:4455")
         self.assertEqual(peer.port, 8770)
         self.assertEqual(peer.flags, DEFAULT_AIRDROP_FLAGS)
+
+    def test_announcement_nsec(self) -> None:
+        pkt = build_service_announcement(
+            instance_id="a1b2c3d4e5f6", host_label="alarm", ipv6="fe80::11:22ff:fe33:4455", port=8770,
+        )
+        self.assertEqual(int.from_bytes(pkt[10:12], "big"), 2)  # two additional records
+        parsed = parse_mdns_packet(pkt)
+        assert parsed is not None
+        self.assertEqual(parsed.nsecs["alarm.local."], {TYPE_AAAA})
+        self.assertEqual(parsed.nsecs["a1b2c3d4e5f6._airdrop._tcp.local."], {TYPE_TXT, TYPE_SRV})
+        # the records the peers use are still all there
+        self.assertEqual(len(extract_airdrop_peers(parsed, ifname="awdl0")), 1)
+
+    def test_source_hook_once_per_address(self) -> None:
+        seen: list[str] = []
+        with mock.patch("aurora_airdrop.mdns.socket.if_nametoindex", return_value=13):
+            m = LinkLocalMdns("awdl0", on_source=seen.append)
+        m._note_source(("fe80::200:5eff:fe00:3%awdl0", 5353, 0, 13))
+        m._note_source(("fe80::200:5eff:fe00:3%awdl0", 5353, 0, 13))
+        m._note_source(("fe80::200:5eff:fe00:2", 5353, 0, 13))
+        m._note_source(("2001:db8::1", 5353, 0, 13))
+        self.assertEqual(seen, ["fe80::200:5eff:fe00:3", "fe80::200:5eff:fe00:2"])
 
     def test_ptr_query_and_qu_flag(self) -> None:
         q = build_ptr_query(AIRDROP_SERVICE)

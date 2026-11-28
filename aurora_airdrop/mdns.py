@@ -22,10 +22,13 @@ MDNS_PORT = 5353
 AIRDROP_SERVICE = "_airdrop._tcp.local."
 
 # DNS record types & classes
+TYPE_A = 1
 TYPE_PTR = 12
 TYPE_TXT = 16
 TYPE_AAAA = 28
 TYPE_SRV = 33
+TYPE_NSEC = 47
+TYPE_ANY = 255
 CLASS_IN = 1
 CLASS_IN_FLUSH = 0x8001
 
@@ -105,6 +108,15 @@ def _pack_rr(name: str, rtype: int, rclass: int, ttl: int, rdata: bytes) -> byte
     )
 
 
+def _nsec_rdata(owner: str, types: tuple[int, ...]) -> bytes:
+    """NSEC as mDNS uses it (RFC 6762 6.1): the owner itself as next name, window 0, its types."""
+    nbytes = max(types) // 8 + 1
+    bitmap = bytearray(nbytes)
+    for t in types:
+        bitmap[t // 8] |= 0x80 >> (t % 8)
+    return encode_dns_name(owner) + bytes([0, nbytes]) + bytes(bitmap)
+
+
 def build_ptr_query(service: str = AIRDROP_SERVICE, unicast_response: bool = False) -> bytes:
     """Build an mDNS PTR query packet for _airdrop._tcp.local."""
     return build_record_query(service, TYPE_PTR, unicast_response=unicast_response)
@@ -142,9 +154,18 @@ def build_service_announcement(
             _pack_rr(host_fqdn, TYPE_AAAA, CLASS_IN_FLUSH, ttl, aaaa_rdata),
         ]
     )
+    # What Apple hosts send with them: the host has no A record, the instance only SRV and TXT.
+    # A Mac without these keeps asking for the A record and never connects.
+    additional = b"".join(
+        [
+            _pack_rr(host_fqdn, TYPE_NSEC, CLASS_IN_FLUSH, ttl, _nsec_rdata(host_fqdn, (TYPE_AAAA,))),
+            _pack_rr(full_instance, TYPE_NSEC, CLASS_IN_FLUSH, ttl,
+                     _nsec_rdata(full_instance, (TYPE_TXT, TYPE_SRV))),
+        ]
+    )
     # QR=1, AA=1 -> 0x8400
-    header = struct.pack("!HHHHHH", 0, 0x8400, 0, 4, 0, 0)
-    return header + answers
+    header = struct.pack("!HHHHHH", 0, 0x8400, 0, 4, 0, 2)
+    return header + answers + additional
 
 
 def parse_txt_record(rdata: bytes) -> dict[str, str]:
@@ -177,6 +198,7 @@ class ParsedMdnsPacket:
     txts: dict[str, tuple[dict[str, str], int]]
     aaaas: dict[str, tuple[str, int]]
     unicast_questions: list[tuple[str, int]] = field(default_factory=list)
+    nsecs: dict[str, set[int]] = field(default_factory=dict)
 
 
 def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
@@ -192,6 +214,7 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
     srvs: dict[str, tuple[str, int, int]] = {}
     txts: dict[str, tuple[dict[str, str], int]] = {}
     aaaas: dict[str, tuple[str, int]] = {}
+    nsecs: dict[str, set[int]] = {}
 
     try:
         for _ in range(qdcount):
@@ -228,7 +251,18 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
                 txts[lname] = (parse_txt_record(rdata), ttl)
             elif rtype == TYPE_AAAA and rdlen == 16:
                 aaaas[lname] = (socket.inet_ntop(socket.AF_INET6, rdata), ttl)
-    except ValueError:
+            elif rtype == TYPE_NSEC:
+                _next, bm = decode_dns_name(packet, rdata_start)
+                present: set[int] = set()
+                while bm + 2 <= rdata_start + rdlen:
+                    window, blen = packet[bm], packet[bm + 1]
+                    for i, byte in enumerate(packet[bm + 2 : bm + 2 + blen]):
+                        for bit in range(8):
+                            if byte & (0x80 >> bit):
+                                present.add(window * 256 + i * 8 + bit)
+                    bm += 2 + blen
+                nsecs[lname] = present
+    except (ValueError, IndexError):
         return None
 
     return ParsedMdnsPacket(
@@ -239,6 +273,7 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
         txts=txts,
         aaaas=aaaas,
         unicast_questions=unicast_questions,
+        nsecs=nsecs,
     )
 
 
@@ -317,6 +352,7 @@ class LinkLocalMdns:
         flags: int = DEFAULT_AIRDROP_FLAGS,
         on_peer: Optional[Callable[[AirDropPeer], None]] = None,
         reannounce_interval: float = 15.0,
+        on_source: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.ifname = ifname
         self.ifindex = socket.if_nametoindex(ifname)
@@ -326,6 +362,8 @@ class LinkLocalMdns:
         self.port = port
         self.flags = flags
         self.on_peer = on_peer
+        self.on_source = on_source
+        self._sources: set[str] = set()
         self.reannounce_interval = reannounce_interval
         self._sock: Optional[socket.socket] = None
         self._stop = threading.Event()
@@ -437,6 +475,19 @@ class LinkLocalMdns:
                 pass
             self._sock = None
 
+    def _note_source(self, src_addr: tuple) -> None:
+        """Hand every new sender on the link to on_source once (a peer's first packet is mDNS)."""
+        if not self.on_source or not src_addr:
+            return
+        ip = str(src_addr[0]).split("%", 1)[0].lower()
+        if not ip.startswith("fe80:") or ip in self._sources:
+            return
+        self._sources.add(ip)
+        try:
+            self.on_source(ip)
+        except Exception as exc:  # noqa: BLE001 - a helper must not stop the responder
+            LOG.debug("mDNS source hook failed for %s: %s", ip, exc)
+
     def _recv_packet(self) -> Optional[tuple[bytes, tuple]]:
         assert self._sock is not None
         if self._pktinfo_enabled and hasattr(self._sock, "recvmsg"):
@@ -474,6 +525,7 @@ class LinkLocalMdns:
             if pkt is None:
                 continue
             data, src_addr = pkt
+            self._note_source(src_addr)
             parsed = parse_mdns_packet(data)
             if not parsed:
                 continue
@@ -481,7 +533,8 @@ class LinkLocalMdns:
                 full_inst = f"{self.instance_id}.{AIRDROP_SERVICE}".lower()
                 host_fqdn = f"{self.host_label}.local.".lower()
                 wanted_names = (AIRDROP_SERVICE, full_inst, host_fqdn)
-                wanted_types = (TYPE_PTR, TYPE_SRV, TYPE_TXT, TYPE_AAAA, 255)
+                # A and NSEC too: the answer carries the NSEC that says there is no A record
+                wanted_types = (TYPE_PTR, TYPE_SRV, TYPE_TXT, TYPE_AAAA, TYPE_A, TYPE_NSEC, TYPE_ANY)
                 wants_reply = any(
                     qname in wanted_names and qtype in wanted_types
                     for qname, qtype in parsed.questions

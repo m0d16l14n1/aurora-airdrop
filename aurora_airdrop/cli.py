@@ -140,6 +140,9 @@ def cmd_receive(args: argparse.Namespace) -> int:
         port=server.actual_port,
         flags=args.flags,
         on_peer=_on_peer,
+        # Every sender on the link gets a neighbor entry before its first SYN (no PEER_ADD: the
+        # one unicast ring stays with whoever transfers)
+        on_source=lambda ip: ensure_peer_neighbor(info.name, ip, register=False),
     )
     mdns.start()
 
@@ -204,6 +207,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
     mdns = LinkLocalMdns(
         ifname=info.name,
         on_peer=lambda peer: ensure_peer_neighbor(info.name, peer.ipv6),
+        on_source=lambda ip: ensure_peer_neighbor(info.name, ip, register=False),
     )
     mdns.start()
     try:
@@ -306,6 +310,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     mdns = LinkLocalMdns(
         ifname=info.name,
         on_peer=lambda peer: ensure_peer_neighbor(info.name, peer.ipv6),
+        on_source=lambda ip: ensure_peer_neighbor(info.name, ip, register=False),
     )
     mdns.start()
     try:
