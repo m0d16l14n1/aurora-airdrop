@@ -21,7 +21,7 @@ from aurora_airdrop.archive import (
     pack_airdrop_archive,
     uti_for_path,
 )
-from aurora_airdrop.cli import _discover_matches, boot_instance_id
+from aurora_airdrop.cli import _discover_matches, _pick_by_model, boot_instance_id
 from aurora_airdrop.awdl import (
     bring_interface_down,
     _find_peer_ctl,
@@ -591,6 +591,48 @@ class TestHttpsTransferLoopback(unittest.TestCase):
                     client.send_files([src])
             finally:
                 server.stop()
+
+
+class PickByModelTests(unittest.TestCase):
+    """The sender keeps looking: a phone found after another peer is still tried (run 20261128-070514)."""
+
+    @staticmethod
+    def _peer(iid, flags, ip):
+        from aurora_airdrop.mdns import AirDropPeer
+        return AirDropPeer(instance_id=iid, service_name=iid, host_name=iid + ".local.", ipv6=ip,
+                           port=8770, flags=flags)
+
+    def test_late_peer_and_flags_first(self):
+        silent = self._peer("silent", 0, "fe80::1")
+        phone = self._peer("phone", 0x1b3fb, "fe80::2")
+        rounds = [[silent], [silent, phone]]
+        tried = []
+
+        def refresh():
+            return rounds.pop(0) if len(rounds) > 1 else rounds[0]
+
+        class Client:
+            def __init__(self, ipv6, **_kw):
+                self.ip = ipv6
+
+            def discover(self):
+                tried.append(self.ip)
+                if self.ip == "fe80::1":
+                    raise TimeoutError("timed out")
+                return {"ReceiverComputerName": "iPhone", "IsAirDropable": True}
+
+            def close(self):
+                pass
+
+        info = SimpleNamespace(name="awdl0", ifindex=13)
+        with mock.patch("aurora_airdrop.cli.AirDropClient", Client), \
+                mock.patch("aurora_airdrop.cli.ensure_peer_neighbor"), \
+                mock.patch("aurora_airdrop.cli.time.sleep"):
+            got = _pick_by_model(info, [silent], "iPhone", "alarm", "MacBookAir", window=5.0,
+                                 refresh=refresh)
+        self.assertIs(got, phone)
+        # round 1 only knew the silent peer; in round 2 the flagged phone goes before it
+        self.assertEqual(tried, ["fe80::1", "fe80::2"])
 
 
 if __name__ == "__main__":

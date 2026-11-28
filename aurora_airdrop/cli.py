@@ -228,23 +228,44 @@ def cmd_discover(args: argparse.Namespace) -> int:
     return 0
 
 
-def _pick_by_model(info, peers, want: str, sender_name: str, model: str, window: float = 30.0):
+def _flagged_first(peers: list) -> list:
+    """Peers that advertise AirDrop flags before those with an empty TXT (seen on devices that never answered)."""
+    return sorted(peers, key=lambda p: p.flags == 0)
+
+
+def _pick_by_model(info, peers, want: str, sender_name: str, model: str, window: float = 30.0,
+                   refresh=None):
     """The first discovered peer whose /Discover reply names `want` (e.g. "iPhone").
 
     One short /Discover per peer in turn, round after round until `window` s have passed: a phone
     just woken over BLE can take a while to answer on AWDL, and it need not be the first peer.
-    `want` is matched against the model and the computer name: an iPhone's reply carries
+    `refresh` (optional) returns the peers discovered so far: each round adds the new ones, so a
+    phone that shows up after the first one does not wait behind it. Peers with AirDrop flags go
+    first. `want` is matched against the model and the computer name: an iPhone's reply carries
     only ReceiverComputerName and IsAirDropable, no model. A peer that
     answered is not asked again; one that says it cannot take files now is skipped.
     """
     for peer in peers:
         LOG.info("peer %s: host %s port %d flags 0x%x", peer.instance_id, peer.host_name,
                  peer.port, peer.flags)
-    pending = list(peers)
+    pending = _flagged_first(peers)
+    seen = {p.instance_id for p in peers}
     answered: list = []
     deadline = time.monotonic() + window
     attempt = 0
-    while pending and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        if refresh is not None:
+            new = [p for p in refresh() if p.instance_id not in seen]
+            for peer in new:
+                seen.add(peer.instance_id)
+                LOG.info("peer %s: host %s port %d flags 0x%x (found while trying the others)",
+                         peer.instance_id, peer.host_name, peer.port, peer.flags)
+            pending = _flagged_first(pending + new)
+        if not pending:
+            if refresh is None:
+                break
+            time.sleep(0.5)
+            continue
         attempt += 1
         for peer in list(pending):
             if time.monotonic() >= deadline:
@@ -327,7 +348,12 @@ def cmd_send(args: argparse.Namespace) -> int:
             return 1
         peer = peers[0]
         if args.to_model:
-            peer = _pick_by_model(info, peers, args.to_model, sender_name, args.model)
+            def _refresh() -> list:
+                mdns.send_query()
+                return _merge_discovered_peers(info.name, mdns.peers())
+
+            peer = _pick_by_model(info, peers, args.to_model, sender_name, args.model,
+                                  refresh=_refresh)
             if peer is None:
                 LOG.error("No peer answered /Discover with a model or name containing %r", args.to_model)
                 return 1
