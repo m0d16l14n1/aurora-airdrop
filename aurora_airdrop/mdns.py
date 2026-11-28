@@ -1,0 +1,534 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Zero-dependency IPv6 link-local mDNS/DNS-SD for _airdrop._tcp.local.
+
+Implements RFC 6762 / RFC 6763 wire encoding and decoding scoped strictly to
+an interface (such as awdl0) over multicast ff02::fb port 5353.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import logging
+import socket
+import struct
+import threading
+import time
+from typing import Callable, Optional
+
+LOG = logging.getLogger(__name__)
+
+MDNS_IPV6_GROUP = "ff02::fb"
+MDNS_PORT = 5353
+AIRDROP_SERVICE = "_airdrop._tcp.local."
+
+# DNS record types & classes
+TYPE_PTR = 12
+TYPE_TXT = 16
+TYPE_AAAA = 28
+TYPE_SRV = 33
+CLASS_IN = 1
+CLASS_IN_FLUSH = 0x8001
+
+# Standard receiver capability flags advertised in the AirDrop TXT record.
+DEFAULT_AIRDROP_FLAGS = 0x03FB
+
+
+@dataclass
+class AirDropPeer:
+    """A peer discovered via _airdrop._tcp.local. over AWDL."""
+
+    instance_id: str
+    service_name: str
+    host_name: str
+    ipv6: str
+    port: int
+    flags: int = 0
+    ifname: str = "awdl0"
+    last_seen: float = field(default_factory=time.monotonic)
+
+
+def encode_dns_name(name: str) -> bytes:
+    """Encode a dotted DNS domain name into length-prefixed labels."""
+    out = bytearray()
+    for label in name.rstrip(".").split("."):
+        raw = label.encode("utf-8")
+        if not (1 <= len(raw) <= 63):
+            raise ValueError(f"invalid DNS label length: {label!r}")
+        out.append(len(raw))
+        out.extend(raw)
+    out.append(0)
+    return bytes(out)
+
+
+def decode_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
+    """Decode a DNS name with RFC 1035 compression pointer support."""
+    labels: list[str] = []
+    jumped = False
+    end_offset = offset
+    seen_offsets: set[int] = set()
+    cur = offset
+    while True:
+        if cur >= len(packet):
+            raise ValueError("truncated DNS name")
+        if cur in seen_offsets:
+            raise ValueError("DNS name compression loop")
+        seen_offsets.add(cur)
+        length = packet[cur]
+        if length == 0:
+            if not jumped:
+                end_offset = cur + 1
+            break
+        if (length & 0xC0) == 0xC0:
+            if cur + 1 >= len(packet):
+                raise ValueError("truncated DNS compression pointer")
+            ptr = ((length & 0x3F) << 8) | packet[cur + 1]
+            if not jumped:
+                end_offset = cur + 2
+                jumped = True
+            cur = ptr
+            continue
+        if length & 0xC0:
+            raise ValueError(f"unsupported DNS label prefix 0x{length:02x}")
+        cur += 1
+        if cur + length > len(packet):
+            raise ValueError("truncated DNS label")
+        labels.append(packet[cur : cur + length].decode("utf-8", errors="replace"))
+        cur += length
+    return ".".join(labels) + ".", end_offset
+
+
+def _pack_rr(name: str, rtype: int, rclass: int, ttl: int, rdata: bytes) -> bytes:
+    return (
+        encode_dns_name(name)
+        + struct.pack("!HHIH", rtype, rclass, ttl, len(rdata))
+        + rdata
+    )
+
+
+def build_ptr_query(service: str = AIRDROP_SERVICE, unicast_response: bool = False) -> bytes:
+    """Build an mDNS PTR query packet for _airdrop._tcp.local."""
+    return build_record_query(service, TYPE_PTR, unicast_response=unicast_response)
+
+
+def build_record_query(name: str, qtype: int, unicast_response: bool = False) -> bytes:
+    """Build an mDNS single-question query packet for any record type."""
+    header = struct.pack("!HHHHHH", 0, 0x0000, 1, 0, 0, 0)
+    qclass = CLASS_IN | (0x8000 if unicast_response else 0)
+    question = encode_dns_name(name) + struct.pack("!HH", qtype, qclass)
+    return header + question
+
+
+def build_service_announcement(
+    instance_id: str,
+    host_label: str,
+    ipv6: str,
+    port: int,
+    flags: int = DEFAULT_AIRDROP_FLAGS,
+    ttl: int = 120,
+) -> bytes:
+    """Build an mDNS response advertising _airdrop._tcp.local. (PTR+SRV+TXT+AAAA)."""
+    full_instance = f"{instance_id}.{AIRDROP_SERVICE}"
+    host_fqdn = f"{host_label}.local."
+    txt_entry = f"flags={flags}".encode("ascii")
+    txt_rdata = bytes([len(txt_entry)]) + txt_entry
+    srv_rdata = struct.pack("!HHH", 0, 0, port) + encode_dns_name(host_fqdn)
+    aaaa_rdata = socket.inet_pton(socket.AF_INET6, ipv6)
+
+    answers = b"".join(
+        [
+            _pack_rr(AIRDROP_SERVICE, TYPE_PTR, CLASS_IN, ttl, encode_dns_name(full_instance)),
+            _pack_rr(full_instance, TYPE_SRV, CLASS_IN_FLUSH, ttl, srv_rdata),
+            _pack_rr(full_instance, TYPE_TXT, CLASS_IN_FLUSH, ttl, txt_rdata),
+            _pack_rr(host_fqdn, TYPE_AAAA, CLASS_IN_FLUSH, ttl, aaaa_rdata),
+        ]
+    )
+    # QR=1, AA=1 -> 0x8400
+    header = struct.pack("!HHHHHH", 0, 0x8400, 0, 4, 0, 0)
+    return header + answers
+
+
+def parse_txt_record(rdata: bytes) -> dict[str, str]:
+    """Parse RFC 6763 key=value TXT strings."""
+    result: dict[str, str] = {}
+    pos = 0
+    while pos < len(rdata):
+        slen = rdata[pos]
+        pos += 1
+        if pos + slen > len(rdata):
+            break
+        entry = rdata[pos : pos + slen].decode("utf-8", errors="replace")
+        pos += slen
+        if "=" in entry:
+            k, v = entry.split("=", 1)
+            result[k.lower()] = v
+        elif entry:
+            result[entry.lower()] = ""
+    return result
+
+
+@dataclass
+class ParsedMdnsPacket:
+    """Parsed mDNS questions and resource records."""
+
+    is_response: bool
+    questions: list[tuple[str, int]]
+    ptrs: dict[str, list[tuple[str, int]]]
+    srvs: dict[str, tuple[str, int, int]]
+    txts: dict[str, tuple[dict[str, str], int]]
+    aaaas: dict[str, tuple[str, int]]
+    unicast_questions: list[tuple[str, int]] = field(default_factory=list)
+
+
+def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
+    """Decode an mDNS packet into structured PTR, SRV, TXT, and AAAA records."""
+    if len(packet) < 12:
+        return None
+    _txid, flags, qdcount, ancount, nscount, arcount = struct.unpack_from("!HHHHHH", packet, 0)
+    is_response = bool(flags & 0x8000)
+    off = 12
+    questions: list[tuple[str, int]] = []
+    unicast_questions: list[tuple[str, int]] = []
+    ptrs: dict[str, list[tuple[str, int]]] = {}
+    srvs: dict[str, tuple[str, int, int]] = {}
+    txts: dict[str, tuple[dict[str, str], int]] = {}
+    aaaas: dict[str, tuple[str, int]] = {}
+
+    try:
+        for _ in range(qdcount):
+            qname, off = decode_dns_name(packet, off)
+            if off + 4 > len(packet):
+                return None
+            qtype, qclass = struct.unpack_from("!HH", packet, off)
+            off += 4
+            entry = (qname.lower(), qtype)
+            questions.append(entry)
+            if qclass & 0x8000:
+                unicast_questions.append(entry)
+
+        for _ in range(ancount + nscount + arcount):
+            name, off = decode_dns_name(packet, off)
+            if off + 10 > len(packet):
+                return None
+            rtype, _rclass, ttl, rdlen = struct.unpack_from("!HHIH", packet, off)
+            off += 10
+            if off + rdlen > len(packet):
+                return None
+            rdata = packet[off : off + rdlen]
+            rdata_start = off
+            off += rdlen
+            lname = name.lower()
+            if rtype == TYPE_PTR:
+                target, _ = decode_dns_name(packet, rdata_start)
+                ptrs.setdefault(lname, []).append((target.lower(), ttl))
+            elif rtype == TYPE_SRV and rdlen >= 6:
+                _prio, _weight, port = struct.unpack_from("!HHH", packet, rdata_start)
+                target, _ = decode_dns_name(packet, rdata_start + 6)
+                srvs[lname] = (target.lower(), port, ttl)
+            elif rtype == TYPE_TXT:
+                txts[lname] = (parse_txt_record(rdata), ttl)
+            elif rtype == TYPE_AAAA and rdlen == 16:
+                aaaas[lname] = (socket.inet_ntop(socket.AF_INET6, rdata), ttl)
+    except ValueError:
+        return None
+
+    return ParsedMdnsPacket(
+        is_response=is_response,
+        questions=questions,
+        ptrs=ptrs,
+        srvs=srvs,
+        txts=txts,
+        aaaas=aaaas,
+        unicast_questions=unicast_questions,
+    )
+
+
+def extract_airdrop_peers(
+    parsed: ParsedMdnsPacket,
+    ifname: str = "awdl0",
+    known_hosts: Optional[dict[str, str]] = None,
+    known_srvs: Optional[dict[str, tuple[str, int]]] = None,
+    known_txts: Optional[dict[str, dict[str, str]]] = None,
+) -> list[AirDropPeer]:
+    """Assemble AirDropPeer objects from a parsed mDNS packet plus cached records."""
+    host_ips = dict(known_hosts or {})
+    for host, (ip, ttl) in parsed.aaaas.items():
+        if ttl > 0:
+            host_ips[host] = ip
+
+    srv_map: dict[str, tuple[str, int]] = dict(known_srvs or {})
+    for svc_name, (host_name, port, ttl) in parsed.srvs.items():
+        if ttl > 0 and port > 0:
+            srv_map[svc_name] = (host_name, port)
+        elif ttl == 0:
+            srv_map.pop(svc_name, None)
+
+    txt_cache: dict[str, dict[str, str]] = dict(known_txts or {})
+    for svc_name, (txt_map, ttl) in parsed.txts.items():
+        if ttl > 0:
+            txt_cache[svc_name] = txt_map
+
+    peers: list[AirDropPeer] = []
+    service_instances: set[str] = set()
+    for target, ttl in parsed.ptrs.get(AIRDROP_SERVICE, []):
+        if ttl > 0:
+            service_instances.add(target)
+    for svc_name in srv_map:
+        if svc_name.endswith("." + AIRDROP_SERVICE):
+            service_instances.add(svc_name)
+
+    for svc_name in service_instances:
+        srv = srv_map.get(svc_name)
+        if not srv:
+            continue
+        host_name, port = srv
+        ipv6 = host_ips.get(host_name)
+        if not ipv6:
+            continue
+        txt_map = txt_cache.get(svc_name, {})
+        try:
+            flags_val = int(txt_map.get("flags", "0"), 0)
+        except ValueError:
+            flags_val = 0
+        instance_id = svc_name.removesuffix("." + AIRDROP_SERVICE)
+        peers.append(
+            AirDropPeer(
+                instance_id=instance_id,
+                service_name=svc_name,
+                host_name=host_name,
+                ipv6=ipv6,
+                port=port,
+                flags=flags_val,
+                ifname=ifname,
+            )
+        )
+    return peers
+
+
+class LinkLocalMdns:
+    """Background IPv6 link-local mDNS advertiser and browser bound to one interface."""
+
+    def __init__(
+        self,
+        ifname: str,
+        instance_id: Optional[str] = None,
+        host_label: Optional[str] = None,
+        ipv6: Optional[str] = None,
+        port: int = 0,
+        flags: int = DEFAULT_AIRDROP_FLAGS,
+        on_peer: Optional[Callable[[AirDropPeer], None]] = None,
+        reannounce_interval: float = 15.0,
+    ) -> None:
+        self.ifname = ifname
+        self.ifindex = socket.if_nametoindex(ifname)
+        self.instance_id = instance_id
+        self.host_label = host_label
+        self.ipv6 = ipv6
+        self.port = port
+        self.flags = flags
+        self.on_peer = on_peer
+        self.reannounce_interval = reannounce_interval
+        self._sock: Optional[socket.socket] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._hosts: dict[str, str] = {}
+        self._srvs: dict[str, tuple[str, int]] = {}
+        self._txts: dict[str, dict[str, str]] = {}
+        self._peers: dict[str, AirDropPeer] = {}
+        self._last_announce = 0.0
+        self._pktinfo_enabled = False
+
+    def start(self) -> None:
+        """Open the IPv6 multicast socket and start receiving/answering."""
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        if hasattr(socket, "IPV6_RECVPKTINFO"):
+            try:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RECVPKTINFO, 1)
+                self._pktinfo_enabled = True
+            except OSError:
+                self._pktinfo_enabled = False
+        sock.bind(("::", MDNS_PORT))
+        mreq = socket.inet_pton(socket.AF_INET6, MDNS_IPV6_GROUP) + struct.pack("@I", self.ifindex)
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, mreq)
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, struct.pack("@I", self.ifindex))
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP, 0)
+        sock.settimeout(0.5)
+        self._sock = sock
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name=f"mdns-{self.ifname}", daemon=True)
+        self._thread.start()
+        if self._can_advertise():
+            self.announce_burst(count=2, interval=0.2)
+
+    def _can_advertise(self) -> bool:
+        return bool(self.instance_id and self.host_label and self.ipv6 and self.port)
+
+    def _build_announcement(self, ttl: int = 120) -> bytes:
+        return build_service_announcement(
+            instance_id=self.instance_id or "",
+            host_label=self.host_label or "",
+            ipv6=self.ipv6 or "::1",
+            port=self.port,
+            flags=self.flags,
+            ttl=ttl,
+        )
+
+    def announce(self, ttl: int = 120, unicast_to: Optional[tuple] = None) -> None:
+        """Broadcast (or unicast-reply) our _airdrop._tcp.local. service announcement."""
+        if not self._sock or not self._can_advertise():
+            return
+        pkt = self._build_announcement(ttl=ttl)
+        if unicast_to is not None:
+            try:
+                self._sock.sendto(pkt, (unicast_to[0], unicast_to[1], 0, self.ifindex))
+            except OSError as exc:
+                LOG.debug("mDNS unicast reply failed on %s: %s", self.ifname, exc)
+        self._send_multicast(pkt)
+        self._last_announce = time.monotonic()
+
+    def announce_burst(self, count: int = 3, interval: float = 0.25) -> None:
+        """Send a short burst of mDNS announcements (e.g. on startup or BLE wake)."""
+        if not self._sock or not self._can_advertise():
+            return
+        for idx in range(max(1, count)):
+            self.announce()
+            if idx + 1 < count and not self._stop.is_set():
+                time.sleep(interval)
+
+    def send_query(self) -> None:
+        """Send an mDNS PTR query for _airdrop._tcp.local."""
+        if not self._sock:
+            return
+        self._send_multicast(build_ptr_query(AIRDROP_SERVICE))
+
+    def _send_multicast(self, payload: bytes) -> None:
+        if not self._sock:
+            return
+        try:
+            self._sock.sendto(payload, (MDNS_IPV6_GROUP, MDNS_PORT, 0, self.ifindex))
+        except OSError as exc:
+            LOG.debug("mDNS multicast send failed on %s: %s", self.ifname, exc)
+
+    def peers(self) -> list[AirDropPeer]:
+        """Return currently discovered peers."""
+        with self._lock:
+            return list(self._peers.values())
+
+    def stop(self) -> None:
+        """Send goodbye (TTL=0) if advertising and close the socket."""
+        if self._can_advertise():
+            self.announce(ttl=0)
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        if self._sock:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _recv_packet(self) -> Optional[tuple[bytes, tuple]]:
+        assert self._sock is not None
+        if self._pktinfo_enabled and hasattr(self._sock, "recvmsg"):
+            data, ancdata, _flags, addr = self._sock.recvmsg(4096, 1024)
+            pkt_ifindex = 0
+            for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                if (
+                    cmsg_level == socket.IPPROTO_IPV6
+                    and cmsg_type == getattr(socket, "IPV6_PKTINFO", -1)
+                    and len(cmsg_data) >= 20
+                ):
+                    pkt_ifindex = struct.unpack_from("@I", cmsg_data, 16)[0]
+                    break
+            if pkt_ifindex and pkt_ifindex != self.ifindex:
+                return None
+            return data, addr
+        data, addr = self._sock.recvfrom(4096)
+        return data, addr
+
+    def _loop(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            if (
+                self._can_advertise()
+                and self.reannounce_interval > 0
+                and time.monotonic() - self._last_announce >= self.reannounce_interval
+            ):
+                self.announce()
+            try:
+                pkt = self._recv_packet()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if pkt is None:
+                continue
+            data, src_addr = pkt
+            parsed = parse_mdns_packet(data)
+            if not parsed:
+                continue
+            if self._can_advertise():
+                full_inst = f"{self.instance_id}.{AIRDROP_SERVICE}".lower()
+                host_fqdn = f"{self.host_label}.local.".lower()
+                wanted_names = (AIRDROP_SERVICE, full_inst, host_fqdn)
+                wanted_types = (TYPE_PTR, TYPE_SRV, TYPE_TXT, TYPE_AAAA, 255)
+                wants_reply = any(
+                    qname in wanted_names and qtype in wanted_types
+                    for qname, qtype in parsed.questions
+                )
+                if wants_reply:
+                    wants_qu = any(
+                        qname in wanted_names and qtype in wanted_types
+                        for qname, qtype in parsed.unicast_questions
+                    )
+                    self.announce(unicast_to=src_addr if wants_qu else None)
+            followup_queries: list[bytes] = []
+            with self._lock:
+                for host, (ip, ttl) in parsed.aaaas.items():
+                    if ttl > 0:
+                        self._hosts[host] = ip
+                    elif ttl == 0:
+                        self._hosts.pop(host, None)
+                for svc_name, (host_name, port, ttl) in parsed.srvs.items():
+                    if ttl > 0 and port > 0:
+                        self._srvs[svc_name] = (host_name, port)
+                        if host_name not in self._hosts:
+                            followup_queries.append(build_record_query(host_name, TYPE_AAAA))
+                    elif ttl == 0:
+                        self._srvs.pop(svc_name, None)
+                        inst = svc_name.removesuffix("." + AIRDROP_SERVICE)
+                        self._peers.pop(inst, None)
+                for svc_name, (txt_map, ttl) in parsed.txts.items():
+                    if ttl > 0:
+                        self._txts[svc_name] = txt_map
+                for target, ttl in parsed.ptrs.get(AIRDROP_SERVICE, []):
+                    if ttl > 0 and target not in self._srvs:
+                        followup_queries.append(build_record_query(target, TYPE_SRV))
+                        followup_queries.append(build_record_query(target, TYPE_TXT))
+                found = extract_airdrop_peers(
+                    parsed,
+                    ifname=self.ifname,
+                    known_hosts=self._hosts,
+                    known_srvs=self._srvs,
+                    known_txts=self._txts,
+                )
+                for peer in found:
+                    if peer.instance_id == self.instance_id:
+                        continue
+                    self._peers[peer.instance_id] = peer
+            for q in followup_queries:
+                self._send_multicast(q)
+            if self.on_peer:
+                for peer in found:
+                    if peer.instance_id != self.instance_id:
+                        self.on_peer(peer)

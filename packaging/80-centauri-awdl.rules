@@ -1,0 +1,2 @@
+# Keep the N1 AWDL peer-to-peer interface named awdl0 and out of NetworkManager DHCP.
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="awdl*", ENV{NM_UNMANAGED}="1", NAME="awdl0"

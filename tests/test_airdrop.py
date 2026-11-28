@@ -1,0 +1,546 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Unit and end-to-end loopback integration tests for aurora-airdrop."""
+
+from __future__ import annotations
+
+import gzip
+import io
+from pathlib import Path
+import stat
+import tempfile
+from types import SimpleNamespace
+import unittest
+import zlib
+
+from aurora_airdrop.archive import (
+    _write_odc_entry,
+    decode_upload_body,
+    extract_airdrop_archive,
+    frame_zlib,
+    pack_airdrop_archive,
+    uti_for_path,
+)
+from aurora_airdrop.cli import _discover_matches, boot_instance_id
+from aurora_airdrop.awdl import (
+    _find_peer_ctl,
+    add_awdl_peer,
+    build_airdrop_service_tlvs,
+    clear_awdl_service_tlvs,
+    decode_awdl_dns_name,
+    ipv6_eui64_to_mac,
+    mac_to_eui64_link_local,
+    parse_awdl_services,
+    read_awdl_service_peers,
+    read_awdl_status,
+    remove_awdl_peer,
+    set_awdl_arpa,
+    set_awdl_service_tlvs,
+)
+from aurora_airdrop.ble import (
+    MANUFACTURER_ID,
+    BlueZWakeListener,
+    _parse_btmon_line,
+    build_wake_payload,
+    parse_ad_structures,
+    parse_manufacturer_data,
+    short_contact_hash,
+)
+from aurora_airdrop.http_proto import (
+    AirDropClient,
+    AirDropServer,
+    IncomingOffer,
+    _ScopedHTTPSConnection,
+)
+from aurora_airdrop.mdns import (
+    AIRDROP_SERVICE,
+    DEFAULT_AIRDROP_FLAGS,
+    TYPE_AAAA,
+    TYPE_SRV,
+    build_ptr_query,
+    build_record_query,
+    build_service_announcement,
+    extract_airdrop_peers,
+    parse_mdns_packet,
+)
+
+
+class TestBleWake(unittest.TestCase):
+    def test_roundtrip_everyone_payload(self) -> None:
+        payload = build_wake_payload()
+        ad = payload.to_ad_bytes()
+        self.assertEqual(ad[1], 0xFF)
+        self.assertEqual(int.from_bytes(ad[2:4], "little"), MANUFACTURER_ID)
+        decoded = parse_ad_structures(ad)
+        self.assertEqual(decoded, payload)
+
+    def test_roundtrip_contact_hashes(self) -> None:
+        payload = build_wake_payload(["Alice@Example.com", "+15551234567"])
+        self.assertEqual(payload.hashes[0], short_contact_hash("alice@example.com"))
+        self.assertEqual(payload.hashes[1], short_contact_hash("+15551234567"))
+        self.assertEqual(payload.hashes[2], b"\x00\x00")
+        decoded = parse_manufacturer_data(payload.to_tlv_bytes())
+        self.assertEqual(decoded, payload)
+
+    def test_invalid_truncated_returns_none(self) -> None:
+        self.assertIsNone(parse_manufacturer_data(b"\x05\x12\x00\x01"))
+        self.assertIsNone(parse_ad_structures(b"\x20\xff\x4c\x00"))
+
+    def test_btmon_line_parsing(self) -> None:
+        payload = build_wake_payload(["bob@example.com"])
+        ad_hex = payload.to_ad_bytes().hex(" ")
+        tlv_hex = payload.to_tlv_bytes().hex(" ")
+        self.assertEqual(_parse_btmon_line(f"        Data[24]: {ad_hex}\n"), payload)
+        self.assertEqual(_parse_btmon_line(f"        Data: {tlv_hex}\n"), payload)
+        self.assertIsNone(_parse_btmon_line("        Company: Example (76)\n"))
+        self.assertIsNone(_parse_btmon_line("        Data: 02 01 1a\n"))
+
+    def test_btmon_multiline_apple_tlv(self) -> None:
+        """btmon splits a decoded Apple TLV over a header and hex-dump lines."""
+        payload = build_wake_payload(["bob@example.com"])
+        body = payload.to_tlv_bytes()[2:]
+        dump = [
+            "> HCI Event: LE Meta Event (0x3e) plen 43\n",
+            "      LE Advertising Report (0x02)\n",
+            "        Company: Apple, Inc. (76)\n",
+            "          Type: AirDrop (5)\n",
+            f"          Data[{len(body)}]:\n",
+            "            " + body[:16].hex(" ") + "\n",
+            "            " + body[16:].hex(" ") + "\n",
+            "        RSSI: -48 dBm (0xd0)\n",
+            "> HCI Event: LE Meta Event (0x3e) plen 20\n",
+            "        Company: Apple, Inc. (76)\n",
+            "          Type: Nearby Info (16)\n",
+            "          Data[2]:\n",
+            "            01 02\n",
+        ]
+        seen = []
+        listener = BlueZWakeListener(on_wake=seen.append, debounce_sec=0.0)
+        listener._proc = SimpleNamespace(stdout=iter(dump))
+        listener._loop()
+        self.assertEqual(seen, [payload])
+
+
+class TestAwdlAddress(unittest.TestCase):
+    def test_mac_to_eui64(self) -> None:
+        self.assertEqual(
+            mac_to_eui64_link_local("02:11:22:33:44:55"),
+            "fe80::11:22ff:fe33:4455",
+        )
+        self.assertEqual(
+            mac_to_eui64_link_local("a4:83:e7:01:02:03"),
+            "fe80::a683:e7ff:fe01:203",
+        )
+        self.assertEqual(
+            ipv6_eui64_to_mac("fe80::11:22ff:fe33:4455"),
+            "02:11:22:33:44:55",
+        )
+        self.assertEqual(
+            ipv6_eui64_to_mac("fe80::a683:e7ff:fe01:203%awdl0"),
+            "a4:83:e7:01:02:03",
+        )
+        self.assertIsNone(ipv6_eui64_to_mac("::1"))
+        self.assertIsNone(ipv6_eui64_to_mac("2001:db8::1"))
+
+    def test_find_peer_ctl_direct_and_per_pci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(_find_peer_ctl(root))
+
+            pci_dir = root / "0000:01:00.0"
+            pci_dir.mkdir()
+            pci_ctl = pci_dir / "awdl_peers"
+            pci_ctl.write_text("", encoding="utf-8")
+            arpa_ctl = pci_dir / "awdl_arpa"
+            arpa_ctl.write_text("", encoding="utf-8")
+            status_ctl = pci_dir / "awdl_status"
+            status_ctl.write_text("interface=awdl0 active=1\n", encoding="utf-8")
+
+            self.assertEqual(_find_peer_ctl(root), pci_ctl)
+            self.assertTrue(add_awdl_peer("02:11:22:33:44:55", debugfs_root=root))
+            self.assertEqual(pci_ctl.read_text(encoding="utf-8"), "add 02:11:22:33:44:55\n")
+            self.assertTrue(remove_awdl_peer("02:11:22:33:44:55", debugfs_root=root))
+            self.assertEqual(pci_ctl.read_text(encoding="utf-8"), "del 02:11:22:33:44:55\n")
+            self.assertTrue(set_awdl_arpa("My MacBook.local", debugfs_root=root))
+            self.assertEqual(arpa_ctl.read_text(encoding="utf-8"), "My-MacBook\n")
+            self.assertEqual(read_awdl_status(debugfs_root=root), "interface=awdl0 active=1")
+
+            direct = root / "awdl_peers"
+            direct.write_text("", encoding="utf-8")
+            self.assertEqual(_find_peer_ctl(root), direct)
+
+    def test_awdl_service_response_tlvs_roundtrip(self) -> None:
+        tlvs = build_airdrop_service_tlvs(
+            instance_id="a1b2c3d4e5f6",
+            host_label="aurora-j815",
+            port=8770,
+            flags=DEFAULT_AIRDROP_FLAGS,
+        )
+        self.assertLessEqual(len(tlvs), 220)
+        # Decode raw 0x02 TLVs into simulated kernel awdl_services debugfs lines.
+        lines: list[str] = []
+        pos = 0
+        while pos < len(tlvs):
+            tlv_type = tlvs[pos]
+            tlv_len = int.from_bytes(tlvs[pos + 1 : pos + 3], "little")
+            body = tlvs[pos + 3 : pos + 3 + tlv_len]
+            pos += 3 + tlv_len
+            self.assertEqual(tlv_type, 0x02)
+            nlen = int.from_bytes(body[0:2], "little")
+            name_raw = body[2 : 2 + nlen]
+            dns_type = body[2 + nlen]
+            rdlen = int.from_bytes(body[4 + nlen : 6 + nlen], "little")
+            rdata_raw = body[6 + nlen : 6 + nlen + rdlen]
+            lines.append(
+                f"mac=02:11:22:33:44:55 chan=6 arpa=aurora-j815 type={dns_type} "
+                f"name={name_raw.hex()} rdata={rdata_raw.hex()} age_ms=42"
+            )
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(decode_awdl_dns_name(b"\x08_airdrop\xc0\x15"), "_airdrop._tcp.local.")
+
+        peers = parse_awdl_services("\n".join(lines), ifname="awdl0")
+        self.assertEqual(len(peers), 1)
+        peer = peers[0]
+        self.assertEqual(peer.instance_id, "a1b2c3d4e5f6")
+        self.assertEqual(peer.host_name, "aurora-j815.local.")
+        self.assertEqual(peer.ipv6, "fe80::11:22ff:fe33:4455")
+        self.assertEqual(peer.port, 8770)
+        self.assertEqual(peer.flags, DEFAULT_AIRDROP_FLAGS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pci_dir = root / "0000:01:00.0"
+            pci_dir.mkdir()
+            svc_ctl = pci_dir / "awdl_service_tlvs"
+            svc_ctl.write_bytes(b"")
+            svc_out = pci_dir / "awdl_services"
+            svc_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            self.assertTrue(set_awdl_service_tlvs(tlvs, debugfs_root=root))
+            self.assertEqual(svc_ctl.read_bytes(), tlvs)
+            disk_peers = read_awdl_service_peers(ifname="awdl0", debugfs_root=root)
+            self.assertEqual(len(disk_peers), 1)
+            self.assertEqual(disk_peers[0].instance_id, "a1b2c3d4e5f6")
+            self.assertTrue(clear_awdl_service_tlvs(debugfs_root=root))
+            self.assertEqual(svc_ctl.read_bytes(), b"")
+
+
+class TestMdns(unittest.TestCase):
+    def test_announcement_roundtrip(self) -> None:
+        pkt = build_service_announcement(
+            instance_id="a1b2c3d4e5f6",
+            host_label="aurora-j815",
+            ipv6="fe80::11:22ff:fe33:4455",
+            port=8770,
+            flags=DEFAULT_AIRDROP_FLAGS,
+        )
+        parsed = parse_mdns_packet(pkt)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertTrue(parsed.is_response)
+        peers = extract_airdrop_peers(parsed, ifname="awdl0")
+        self.assertEqual(len(peers), 1)
+        peer = peers[0]
+        self.assertEqual(peer.instance_id, "a1b2c3d4e5f6")
+        self.assertEqual(peer.ipv6, "fe80::11:22ff:fe33:4455")
+        self.assertEqual(peer.port, 8770)
+        self.assertEqual(peer.flags, DEFAULT_AIRDROP_FLAGS)
+
+    def test_ptr_query_and_qu_flag(self) -> None:
+        q = build_ptr_query(AIRDROP_SERVICE)
+        parsed = parse_mdns_packet(q)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertFalse(parsed.is_response)
+        self.assertEqual(parsed.questions, [(AIRDROP_SERVICE, 12)])
+        self.assertEqual(parsed.unicast_questions, [])
+
+        qu = build_ptr_query(AIRDROP_SERVICE, unicast_response=True)
+        parsed_qu = parse_mdns_packet(qu)
+        self.assertIsNotNone(parsed_qu)
+        assert parsed_qu is not None
+        self.assertEqual(parsed_qu.unicast_questions, [(AIRDROP_SERVICE, 12)])
+
+        srv_q = build_record_query("abc._airdrop._tcp.local.", TYPE_SRV)
+        parsed_srv = parse_mdns_packet(srv_q)
+        assert parsed_srv is not None
+        self.assertEqual(parsed_srv.questions, [("abc._airdrop._tcp.local.", TYPE_SRV)])
+
+        aaaa_q = build_record_query("phone.local.", TYPE_AAAA)
+        parsed_aaaa = parse_mdns_packet(aaaa_q)
+        assert parsed_aaaa is not None
+        self.assertEqual(parsed_aaaa.questions, [("phone.local.", TYPE_AAAA)])
+
+    def test_split_packet_record_assembly(self) -> None:
+        # Simulate iOS sending SRV/TXT in one packet and AAAA in a later packet.
+        full = build_service_announcement(
+            instance_id="deadbeef1234",
+            host_label="iphone-test",
+            ipv6="fe80::12:34ff:fe56:789a",
+            port=8771,
+            flags=0x03FB,
+        )
+        parsed = parse_mdns_packet(full)
+        assert parsed is not None
+        svc = "deadbeef1234._airdrop._tcp.local."
+        peers = extract_airdrop_peers(
+            parse_mdns_packet(build_ptr_query(AIRDROP_SERVICE)),  # type: ignore[arg-type]
+            ifname="awdl0",
+            known_hosts={"iphone-test.local.": "fe80::12:34ff:fe56:789a"},
+            known_srvs={svc: ("iphone-test.local.", 8771)},
+            known_txts={svc: {"flags": "1019"}},
+        )
+        self.assertEqual(len(peers), 1)
+        self.assertEqual(peers[0].instance_id, "deadbeef1234")
+        self.assertEqual(peers[0].port, 8771)
+        self.assertEqual(peers[0].flags, 0x03FB)
+
+
+class TestArchive(unittest.TestCase):
+    def test_pack_and_extract_files_and_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_file = root / "hello.txt"
+            src_file.write_text("aurora airdrop payload\n", encoding="utf-8")
+            src_dir = root / "photos"
+            src_dir.mkdir()
+            (src_dir / "shot.jpg").write_bytes(b"\xff\xd8\xff\xe0test")
+
+            self.assertEqual(uti_for_path(src_file), "public.plain-text")
+            self.assertEqual(uti_for_path(src_dir), "public.folder")
+            self.assertEqual(uti_for_path(src_dir / "shot.jpg"), "public.jpeg")
+
+            blob = pack_airdrop_archive([src_file, src_dir])
+            dest = root / "out"
+            extracted = extract_airdrop_archive(blob, dest)
+            self.assertEqual(len(extracted), 2)
+            self.assertEqual((dest / "hello.txt").read_text(encoding="utf-8"), "aurora airdrop payload\n")
+            self.assertEqual((dest / "photos" / "shot.jpg").read_bytes(), b"\xff\xd8\xff\xe0test")
+
+            # Second extraction into same directory preserves original via unique suffix.
+            extracted2 = extract_airdrop_archive(blob, dest)
+            self.assertEqual(len(extracted2), 2)
+            self.assertTrue((dest / "hello-1.txt").exists())
+
+    def test_reject_path_traversal_and_symlinks(self) -> None:
+        for bad_name, mode in [
+            ("../escape.txt", stat.S_IFREG | 0o644),
+            ("/etc/passwd", stat.S_IFREG | 0o644),
+            ("./link", stat.S_IFLNK | 0o777),
+        ]:
+            buf = io.BytesIO()
+            with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
+                _write_odc_entry(gz, bad_name, 1, mode, 0, b"bad")
+                _write_odc_entry(gz, "TRAILER!!!", 0, 0, 0, b"")
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ValueError):
+                    extract_airdrop_archive(buf.getvalue(), Path(tmp))
+
+
+    def test_framed_zlib_upload(self) -> None:
+        # The iPhone's upload of 2026-11-27: 4-byte big-endian lengths, each followed by zlib data.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "IMG_0001.HEIC").write_bytes(bytes(range(256)) * 300)
+            cpio = gzip.decompress(pack_airdrop_archive([root / "IMG_0001.HEIC"]))
+            frames = [zlib.compress(p) for p in (cpio[:90], cpio[90:40000], cpio[40000:])]
+            body = b"".join(len(f).to_bytes(4, "big") + f for f in frames)
+            self.assertEqual(body[4:6], b"x\x9c")
+            self.assertEqual(decode_upload_body(body), cpio)
+            stream = zlib.compress(cpio)  # one stream cut into frames also decodes
+            split = b"".join(len(c).to_bytes(4, "big") + c for c in (stream[:7], stream[7:]))
+            self.assertEqual(decode_upload_body(split), cpio)
+            out = extract_airdrop_archive(body, root / "out")
+            self.assertEqual([p.name for p in out], ["IMG_0001.HEIC"])
+            self.assertEqual(out[0].read_bytes(), (root / "IMG_0001.HEIC").read_bytes())
+            with self.assertRaises(ValueError):
+                decode_upload_body(body[:-3])
+
+    def test_dvzip_stored_frames_and_appledouble(self) -> None:
+        # An iPhone's x-dvzip body: bit 31 of the frame word marks a stored
+        # (uncompressed) frame, typically 64 KiB of JPEG between zlib frames; the archive carries
+        # a "._" AppleDouble member after the file, which we do not keep.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = bytes((i * 7919) & 0xFF for i in range(150000))
+            raw = io.BytesIO()
+            _write_odc_entry(raw, ".", 1, stat.S_IFDIR | 0o755, 0, b"")
+            _write_odc_entry(raw, "./IMG_0002.JPG", 2, stat.S_IFREG | 0o644, 0, photo)
+            _write_odc_entry(raw, "./._IMG_0002.JPG", 3, stat.S_IFREG | 0o644, 0, b"\0\x05\x16\x07")
+            _write_odc_entry(raw, "TRAILER!!!", 0, 0, 0, b"")
+            cpio = raw.getvalue()
+            head, mid, tail = cpio[:300], cpio[300:300 + 0x10000], cpio[300 + 0x10000:]
+            body = (len(zlib.compress(head)).to_bytes(4, "big") + zlib.compress(head)
+                    + (0x80000000 | len(mid)).to_bytes(4, "big") + mid
+                    + len(zlib.compress(tail)).to_bytes(4, "big") + zlib.compress(tail))
+            self.assertEqual(decode_upload_body(body), cpio)
+            out = extract_airdrop_archive(body, root / "out")
+            self.assertEqual([p.name for p in out], ["IMG_0002.JPG"])
+            self.assertEqual(out[0].read_bytes(), photo)
+            # our own framer stores what zlib cannot shrink, and decodes back
+            noise = bytes(__import__("os").urandom(0x30000))
+            framed = frame_zlib(noise)
+            self.assertTrue(int.from_bytes(framed[:4], "big") & 0x80000000)
+            self.assertEqual(decode_upload_body(framed), noise)
+
+    def test_sender_wrapper_folder_unwrapped(self) -> None:
+        # An iPhone's archive: each file inside its own
+        # "./NSIRD_AirDrop_<id>/" folder. The files land in the destination itself.
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = io.BytesIO()
+            _write_odc_entry(raw, ".", 1, stat.S_IFDIR | 0o755, 0, b"")
+            _write_odc_entry(raw, "./NSIRD_AirDrop_Ab12Cd", 2, stat.S_IFDIR | 0o755, 0, b"")
+            _write_odc_entry(raw, "./NSIRD_AirDrop_Ab12Cd/IMG_0003.JPG", 3, stat.S_IFREG | 0o644, 0, b"jpg")
+            _write_odc_entry(raw, "./NSIRD_AirDrop_Xy34Zw", 4, stat.S_IFDIR | 0o755, 0, b"")
+            _write_odc_entry(raw, "./NSIRD_AirDrop_Xy34Zw/IMG_0003.JPG", 5, stat.S_IFREG | 0o644, 0, b"two")
+            _write_odc_entry(raw, "./album", 6, stat.S_IFDIR | 0o755, 0, b"")
+            _write_odc_entry(raw, "./album/a.png", 7, stat.S_IFREG | 0o644, 0, b"png")
+            _write_odc_entry(raw, "TRAILER!!!", 0, 0, 0, b"")
+            dest = Path(tmp).resolve() / "out"
+            out = extract_airdrop_archive(zlib.compress(raw.getvalue()), dest)
+            self.assertEqual(sorted(p.relative_to(dest).as_posix() for p in out),
+                             ["IMG_0003-1.JPG", "IMG_0003.JPG", "album/a.png"])
+            self.assertEqual(sorted(p.name for p in dest.iterdir()),
+                             ["IMG_0003-1.JPG", "IMG_0003.JPG", "album"])
+
+    def test_newc_cpio(self) -> None:
+        def member(name: bytes, data: bytes, mode: int) -> bytes:
+            fields = (1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name), 0)
+            hdr = b"070701" + b"".join(b"%08X" % v for v in fields)
+            return (hdr + name + b"\0" * ((4 - (110 + len(name)) % 4) % 4)
+                    + data + b"\0" * ((4 - len(data) % 4) % 4))
+
+        blob = member(b"./a.txt\0", b"hello", 0o100644) + member(b"TRAILER!!!\0", b"", 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = extract_airdrop_archive(zlib.compress(blob), Path(tmp))
+            self.assertEqual([p.read_bytes() for p in out], [b"hello"])
+
+    def test_boot_instance_id_is_stable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            boot = Path(tmp) / "boot_id"
+            boot.write_text("0f3c2a1e-0000-4000-8000-000000000001\n")
+            a = boot_instance_id("alarm", str(boot))
+            self.assertEqual(a, boot_instance_id("alarm", str(boot)))
+            self.assertEqual(len(a), 12)
+            int(a, 16)
+            boot.write_text("0f3c2a1e-0000-4000-8000-000000000002\n")
+            self.assertNotEqual(a, boot_instance_id("alarm", str(boot)))
+
+
+class TestPeerChoice(unittest.TestCase):
+    def test_discover_reply_without_model(self) -> None:
+        # An iPhone's /Discover reply: computer name and IsAirDropable only.
+        seen: list = []
+        self.assertTrue(_discover_matches({"ReceiverComputerName": "Test iPhone", "IsAirDropable": True},
+                                          "iphone", seen))
+        self.assertFalse(_discover_matches({"ReceiverComputerName": "Test iPhone", "IsAirDropable": False},
+                                           "iphone", seen))
+        self.assertTrue(_discover_matches({"ReceiverModelName": "Mac15,13", "ReceiverComputerName": "desk"},
+                                          "mac15", seen))
+        self.assertFalse(_discover_matches({}, "iphone", seen))
+        self.assertEqual(seen, ["Test iPhone (no model)", "Test iPhone (no model, not taking files)",
+                                "desk (Mac15,13)", "? (no model)"])
+
+
+class TestHttpsTransferLoopback(unittest.TestCase):
+    def test_discover_ask_upload_and_decline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recv_dir = root / "recv"
+            src = root / "sample.txt"
+            src.write_text("transferred over ipv6 tls", encoding="utf-8")
+
+            offers: list[IncomingOffer] = []
+            seen_addrs: list[str] = []
+            accept_flag = True
+
+            def ask_cb(offer: IncomingOffer) -> bool:
+                offers.append(offer)
+                return accept_flag
+
+            server = AirDropServer(
+                bind_ipv6="::1",
+                port=0,
+                ifindex=0,
+                receive_dir=recv_dir,
+                computer_name="Aurora-Receiver",
+                model_name="MacBookAir15",
+                ask_callback=ask_cb,
+                on_peer_addr=seen_addrs.append,
+                cert_dir=root / "tls",
+            )
+            server.start()
+            try:
+                client = AirDropClient(
+                    ipv6="::1",
+                    port=server.actual_port,
+                    ifindex=0,
+                    sender_name="Aurora-Sender",
+                )
+                info = client.send_files([src])
+                self.assertEqual(info["ReceiverComputerName"], "Aurora-Receiver")
+                self.assertEqual(len(offers), 1)
+                self.assertEqual(offers[0].sender_name, "Aurora-Sender")
+                self.assertIn("::1", seen_addrs)
+                self.assertEqual(
+                    (recv_dir / "sample.txt").read_text(encoding="utf-8"),
+                    "transferred over ipv6 tls",
+                )
+
+                # The iPhone's framed zlib upload is unpacked too (as sample-1.txt).
+                client.send_files([src], "framed")
+                self.assertEqual(
+                    (recv_dir / "sample-1.txt").read_text(encoding="utf-8"),
+                    "transferred over ipv6 tls",
+                )
+
+                # Verify chunked Transfer-Encoding with trailer headers on a keep-alive connection.
+                archive = pack_airdrop_archive([src])
+                chunked_body = (
+                    f"{len(archive):x}\r\n".encode("ascii")
+                    + archive
+                    + b"\r\n0\r\nX-Trailer: ok\r\n\r\n"
+                )
+                conn = _ScopedHTTPSConnection(
+                    "::1",
+                    server.actual_port,
+                    ifindex=0,
+                    timeout=10.0,
+                    context=client._ssl_ctx,
+                )
+                try:
+                    conn.request(
+                        "POST",
+                        "/Upload",
+                        body=chunked_body,
+                        headers={
+                            "Content-Type": "application/x-cpio",
+                            "Transfer-Encoding": "chunked",
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    resp1 = conn.getresponse()
+                    resp1.read()
+                    self.assertEqual(resp1.status, 200)
+                    # Follow-up request on the exact same TCP/TLS connection must stay in sync.
+                    conn.request(
+                        "POST",
+                        "/Discover",
+                        body=b"",
+                        headers={"Content-Length": "0", "Connection": "close"},
+                    )
+                    resp2 = conn.getresponse()
+                    resp2.read()
+                    self.assertEqual(resp2.status, 200)
+                finally:
+                    conn.close()
+                self.assertTrue((recv_dir / "sample-1.txt").exists())
+
+                accept_flag = False
+                with self.assertRaises(PermissionError):
+                    client.send_files([src])
+            finally:
+                server.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

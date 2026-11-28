@@ -1,0 +1,495 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""AWDL network interface lifecycle and IPv6 link-local address helpers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+from pathlib import Path
+import socket
+import struct
+import subprocess
+from typing import Optional
+
+from .mdns import (
+    AIRDROP_SERVICE,
+    DEFAULT_AIRDROP_FLAGS,
+    TYPE_PTR,
+    TYPE_SRV,
+    TYPE_TXT,
+    AirDropPeer,
+    parse_txt_record,
+)
+
+LOG = logging.getLogger(__name__)
+
+AWDL_TLV_SERVICE_RESPONSE = 0x02
+AWDL_SVC_TLVS_MAX = 220
+_AWDL_DNS_SUFFIXES: dict[int, str] = {
+    0xC00C: "local.",
+    0xC015: "_tcp.local.",
+    0xC017: "_udp.local.",
+}
+
+
+@dataclass(frozen=True)
+class InterfaceInfo:
+    """Resolved state for the peer-to-peer Wi-Fi interface."""
+
+    name: str
+    ifindex: int
+    mac: str
+    ipv6_link_local: str
+    is_up: bool
+
+
+def mac_to_eui64_link_local(mac: str) -> str:
+    """Derive RFC 4291 modified EUI-64 IPv6 link-local address from a MAC address."""
+    parts = [int(octet, 16) for octet in mac.strip().split(":")]
+    if len(parts) != 6 or any(not (0 <= p <= 255) for p in parts):
+        raise ValueError(f"invalid MAC address: {mac!r}")
+    eui = [
+        parts[0] ^ 0x02,
+        parts[1],
+        parts[2],
+        0xFF,
+        0xFE,
+        parts[3],
+        parts[4],
+        parts[5],
+    ]
+    words = [
+        (eui[0] << 8) | eui[1],
+        (eui[2] << 8) | eui[3],
+        (eui[4] << 8) | eui[5],
+        (eui[6] << 8) | eui[7],
+    ]
+    raw = b"\xfe\x80\x00\x00\x00\x00\x00\x00" + b"".join(
+        w.to_bytes(2, "big") for w in words
+    )
+    return socket.inet_ntop(socket.AF_INET6, raw)
+
+
+def ipv6_eui64_to_mac(ipv6: str) -> Optional[str]:
+    """Invert an RFC 4291 modified EUI-64 IPv6 link-local address back to a MAC."""
+    addr = ipv6.split("%", 1)[0].strip()
+    try:
+        raw = socket.inet_pton(socket.AF_INET6, addr)
+    except OSError:
+        return None
+    if raw[:8] != b"\xfe\x80\x00\x00\x00\x00\x00\x00":
+        return None
+    if raw[11] != 0xFF or raw[12] != 0xFE:
+        return None
+    mac_bytes = bytes([
+        raw[8] ^ 0x02,
+        raw[9],
+        raw[10],
+        raw[13],
+        raw[14],
+        raw[15],
+    ])
+    return ":".join(f"{b:02x}" for b in mac_bytes)
+
+
+def read_interface_mac(ifname: str, sysfs_root: Path = Path("/sys/class/net")) -> Optional[str]:
+    """Read the hardware MAC address of an interface from sysfs."""
+    addr_path = sysfs_root / ifname / "address"
+    try:
+        mac = addr_path.read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return None
+    if len(mac.split(":")) != 6:
+        return None
+    return mac
+
+
+def read_interface_operstate(ifname: str, sysfs_root: Path = Path("/sys/class/net")) -> str:
+    """Read the operational state of an interface from sysfs."""
+    state_path = sysfs_root / ifname / "operstate"
+    try:
+        return state_path.read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return "unknown"
+
+
+def get_interface_info(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
+    """Inspect a Linux network interface and return its IPv6 link-local details."""
+    try:
+        ifindex = socket.if_nametoindex(ifname)
+    except OSError:
+        return None
+    mac = read_interface_mac(ifname)
+    if not mac:
+        return None
+    oper = read_interface_operstate(ifname)
+    return InterfaceInfo(
+        name=ifname,
+        ifindex=ifindex,
+        mac=mac,
+        ipv6_link_local=mac_to_eui64_link_local(mac),
+        is_up=oper in ("up", "unknown"),
+    )
+
+
+def ensure_interface_up(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
+    """Bring the AWDL interface up and ensure its EUI-64 IPv6 link-local address exists."""
+    info = get_interface_info(ifname)
+    if info is None:
+        LOG.warning("Interface %s not present", ifname)
+        return None
+    try:
+        subprocess.run(
+            ["ip", "link", "set", "dev", ifname, "up"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        subprocess.run(
+            [
+                "ip",
+                "-6",
+                "addr",
+                "replace",
+                f"{info.ipv6_link_local}/64",
+                "dev",
+                ifname,
+                "scope",
+                "link",
+                "nodad",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOG.warning("Failed to configure %s via ip(8): %s", ifname, exc)
+    return get_interface_info(ifname) or info
+
+
+def _find_debugfs_file(name: str, debugfs_root: Path) -> Optional[Path]:
+    """Locate a driver debugfs file (direct or per-PCI-device subdir)."""
+    direct = debugfs_root / name
+    if direct.exists():
+        return direct
+    if debugfs_root.is_dir():
+        for child in sorted(debugfs_root.iterdir()):
+            cand = child / name
+            if cand.exists():
+                return cand
+    return None
+
+
+def _find_peer_ctl(debugfs_root: Path) -> Optional[Path]:
+    """Locate the driver's awdl_peers debugfs file (direct or per-PCI-device subdir)."""
+    return _find_debugfs_file("awdl_peers", debugfs_root)
+
+
+def add_awdl_peer(mac: str, debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri")) -> bool:
+    """Register a discovered AWDL peer MAC with the kernel driver if supported."""
+    peer_ctl = _find_peer_ctl(debugfs_root)
+    if peer_ctl is None:
+        return False
+    try:
+        peer_ctl.write_text(f"add {mac}\n", encoding="utf-8")
+        return True
+    except OSError as exc:
+        LOG.debug("awdl_peers add failed for %s: %s", mac, exc)
+        return False
+
+
+def remove_awdl_peer(mac: str, debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri")) -> bool:
+    """Remove an AWDL peer MAC from the kernel driver if supported."""
+    peer_ctl = _find_peer_ctl(debugfs_root)
+    if peer_ctl is None:
+        return False
+    try:
+        peer_ctl.write_text(f"del {mac}\n", encoding="utf-8")
+        return True
+    except OSError as exc:
+        LOG.debug("awdl_peers del failed for %s: %s", mac, exc)
+        return False
+
+
+def set_awdl_arpa(hostname: str, debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri")) -> bool:
+    """Publish the local ARPA hostname label into AWDL beacon TLVs if supported."""
+    arpa_ctl = _find_debugfs_file("awdl_arpa", debugfs_root)
+    if arpa_ctl is None:
+        return False
+    label = hostname.strip().removesuffix(".local.").removesuffix(".local")
+    label = "".join(c if c.isalnum() or c == "-" else "-" for c in label).strip("-")[:63]
+    if not label:
+        return False
+    try:
+        arpa_ctl.write_text(f"{label}\n", encoding="utf-8")
+        return True
+    except OSError as exc:
+        LOG.debug("awdl_arpa write failed for %s: %s", label, exc)
+        return False
+
+
+def read_awdl_status(debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri")) -> Optional[str]:
+    """Read driver debugfs awdl_status if readable."""
+    status_file = _find_debugfs_file("awdl_status", debugfs_root)
+    if status_file is None:
+        return None
+    try:
+        return status_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _encode_awdl_dns_name(name: str) -> bytes:
+    """Encode a DNS-SD name using compact AWDL suffix pointers when possible."""
+    lower = name.rstrip(".") + "."
+    suffix = b"\x00"
+    prefix = lower
+    if lower.endswith("._tcp.local."):
+        prefix = lower[: -len("._tcp.local.")]
+        suffix = b"\xc0\x15"
+    elif lower.endswith("._udp.local."):
+        prefix = lower[: -len("._udp.local.")]
+        suffix = b"\xc0\x17"
+    elif lower.endswith(".local."):
+        prefix = lower[: -len(".local.")]
+        suffix = b"\xc0\x0c"
+    else:
+        prefix = lower.rstrip(".")
+
+    out = bytearray()
+    if prefix:
+        for label in prefix.split("."):
+            raw = label.encode("utf-8")
+            if not (1 <= len(raw) <= 63):
+                raise ValueError(f"invalid AWDL DNS label: {label!r}")
+            out.append(len(raw))
+            out.extend(raw)
+    out.extend(suffix)
+    return bytes(out)
+
+
+def decode_awdl_dns_name(raw: bytes) -> str:
+    """Decode an AWDL DNS-SD name with standard suffix compression pointers."""
+    labels: list[str] = []
+    pos = 0
+    while pos < len(raw):
+        length = raw[pos]
+        if length == 0:
+            break
+        if (length & 0xC0) == 0xC0:
+            if pos + 1 >= len(raw):
+                break
+            marker = (length << 8) | raw[pos + 1]
+            suffix = _AWDL_DNS_SUFFIXES.get(marker)
+            if suffix:
+                return (".".join(labels) + "." + suffix) if labels else suffix
+            break
+        pos += 1
+        if pos + length > len(raw):
+            break
+        labels.append(raw[pos : pos + length].decode("utf-8", errors="replace"))
+        pos += length
+    return ".".join(labels) + "." if labels else ""
+
+
+def _pack_service_response_tlv(name: str, dns_type: int, rdata: bytes) -> bytes:
+    enc_name = _encode_awdl_dns_name(name)
+    body = struct.pack("<H", len(enc_name)) + enc_name + struct.pack("<BBH", dns_type, 0, len(rdata)) + rdata
+    return struct.pack("<BH", AWDL_TLV_SERVICE_RESPONSE, len(body)) + body
+
+
+def build_airdrop_service_tlvs(
+    instance_id: str,
+    host_label: str,
+    port: int,
+    flags: int = DEFAULT_AIRDROP_FLAGS,
+) -> bytes:
+    """Build AWDL Service Response (0x02) TLVs for _airdrop._tcp.local."""
+    clean_host = "".join(c if c.isalnum() or c == "-" else "-" for c in host_label.strip()).strip("-")[:63]
+    if not clean_host:
+        clean_host = "aurora"
+    full_instance = f"{instance_id}.{AIRDROP_SERVICE}"
+    host_fqdn = f"{clean_host}.local."
+
+    ptr_rdata = _encode_awdl_dns_name(full_instance)
+    srv_rdata = struct.pack("!HHH", 0, 0, port) + _encode_awdl_dns_name(host_fqdn)
+    txt_entry = f"flags={flags}".encode("ascii")
+    txt_rdata = bytes([len(txt_entry)]) + txt_entry
+
+    tlvs = b"".join(
+        [
+            _pack_service_response_tlv(AIRDROP_SERVICE, TYPE_PTR, ptr_rdata),
+            _pack_service_response_tlv(full_instance, TYPE_SRV, srv_rdata),
+            _pack_service_response_tlv(full_instance, TYPE_TXT, txt_rdata),
+        ]
+    )
+    if len(tlvs) > AWDL_SVC_TLVS_MAX:
+        raise ValueError(f"AWDL service TLVs exceed {AWDL_SVC_TLVS_MAX} bytes ({len(tlvs)})")
+    return tlvs
+
+
+def set_awdl_service_tlvs(
+    tlvs: bytes,
+    debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri"),
+) -> bool:
+    """Publish raw AWDL over-the-air service TLVs into driver MIF templates."""
+    svc_ctl = _find_debugfs_file("awdl_service_tlvs", debugfs_root)
+    if svc_ctl is None:
+        return False
+    try:
+        svc_ctl.write_bytes(tlvs)
+        return True
+    except OSError as exc:
+        LOG.debug("awdl_service_tlvs write failed (%d bytes): %s", len(tlvs), exc)
+        return False
+
+
+def clear_awdl_service_tlvs(
+    debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri"),
+) -> bool:
+    """Clear published AWDL over-the-air service TLVs."""
+    return set_awdl_service_tlvs(b"", debugfs_root=debugfs_root)
+
+
+def parse_awdl_services(text: str, ifname: str = "awdl0") -> list[AirDropPeer]:
+    """Assemble AirDropPeer entries from driver debugfs awdl_services output."""
+    per_mac: dict[str, dict[str, object]] = {}
+    for line in text.splitlines():
+        fields: dict[str, str] = {}
+        for token in line.strip().split():
+            if "=" in token:
+                k, v = token.split("=", 1)
+                fields[k] = v
+        mac = fields.get("mac", "").lower()
+        if len(mac.split(":")) != 6:
+            continue
+        try:
+            dns_type = int(fields.get("type", "0"), 0)
+            name_raw = bytes.fromhex(fields.get("name", ""))
+            rdata_raw = bytes.fromhex(fields.get("rdata", ""))
+        except ValueError:
+            continue
+        name = decode_awdl_dns_name(name_raw).lower()
+        if not name:
+            continue
+        slot = per_mac.setdefault(
+            mac,
+            {
+                "arpa": "",
+                "ptrs": set(),
+                "srvs": {},
+                "txts": {},
+            },
+        )
+        arpa = fields.get("arpa", "")
+        if arpa and arpa != "-":
+            slot["arpa"] = arpa
+        if dns_type == TYPE_PTR and name == AIRDROP_SERVICE:
+            target = decode_awdl_dns_name(rdata_raw).lower()
+            if target:
+                slot["ptrs"].add(target)  # type: ignore[union-attr]
+        elif dns_type == TYPE_SRV and len(rdata_raw) >= 6:
+            _prio, _weight, port = struct.unpack_from("!HHH", rdata_raw, 0)
+            target_host = decode_awdl_dns_name(rdata_raw[6:]).lower()
+            if port > 0:
+                slot["srvs"][name] = (target_host, port)  # type: ignore[index]
+        elif dns_type == TYPE_TXT:
+            slot["txts"][name] = parse_txt_record(rdata_raw)  # type: ignore[index]
+
+    peers: list[AirDropPeer] = []
+    for mac, slot in per_mac.items():
+        try:
+            ipv6 = mac_to_eui64_link_local(mac)
+        except ValueError:
+            continue
+        arpa = str(slot["arpa"])
+        ptrs: set[str] = slot["ptrs"]  # type: ignore[assignment]
+        srvs: dict[str, tuple[str, int]] = slot["srvs"]  # type: ignore[assignment]
+        txts: dict[str, dict[str, str]] = slot["txts"]  # type: ignore[assignment]
+        instances = set(ptrs)
+        for svc_name in srvs:
+            if svc_name.endswith("." + AIRDROP_SERVICE):
+                instances.add(svc_name)
+        for svc_name in sorted(instances):
+            srv = srvs.get(svc_name)
+            if not srv:
+                continue
+            host_name, port = srv
+            if not host_name:
+                host_name = f"{arpa}.local." if arpa else f"{mac.replace(':', '')}.local."
+            txt_map = txts.get(svc_name, {})
+            try:
+                flags_val = int(txt_map.get("flags", "0"), 0)
+            except ValueError:
+                flags_val = 0
+            instance_id = svc_name.removesuffix("." + AIRDROP_SERVICE)
+            peers.append(
+                AirDropPeer(
+                    instance_id=instance_id,
+                    service_name=svc_name,
+                    host_name=host_name,
+                    ipv6=ipv6,
+                    port=port,
+                    flags=flags_val,
+                    ifname=ifname,
+                )
+            )
+    return peers
+
+
+def read_awdl_service_peers(
+    ifname: str = "awdl0",
+    debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri"),
+) -> list[AirDropPeer]:
+    """Read AirDrop peers discovered via AWDL MIF Service Response TLVs."""
+    svc_file = _find_debugfs_file("awdl_services", debugfs_root)
+    if svc_file is None:
+        return []
+    try:
+        text = svc_file.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return parse_awdl_services(text, ifname=ifname)
+
+
+def ensure_peer_neighbor(
+    ifname: str,
+    ipv6: str,
+    mac: Optional[str] = None,
+    debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri"),
+) -> Optional[str]:
+    """Register an AWDL peer MAC and pre-seed its IPv6 neighbor cache entry.
+
+    Seeding the neighbor table prevents IPv6 NDP Solicitation stalls across
+    AWDL channel-hopping slots when the peer uses an EUI-64 link-local address.
+    """
+    resolved_mac = mac.lower() if mac else ipv6_eui64_to_mac(ipv6)
+    if not resolved_mac:
+        return None
+    add_awdl_peer(resolved_mac, debugfs_root=debugfs_root)
+    addr = ipv6.split("%", 1)[0].strip()
+    try:
+        subprocess.run(
+            [
+                "ip",
+                "-6",
+                "neigh",
+                "replace",
+                addr,
+                "lladdr",
+                resolved_mac,
+                "dev",
+                ifname,
+                "nud",
+                "reachable",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOG.debug("ip -6 neigh replace failed for %s (%s): %s", addr, resolved_mac, exc)
+    return resolved_mac

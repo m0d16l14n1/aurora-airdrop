@@ -1,0 +1,430 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Command-line interface for aurora-airdrop."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import logging
+from pathlib import Path
+import secrets
+import signal
+import socket
+import sys
+import time
+from typing import Optional
+
+from .awdl import (
+    build_airdrop_service_tlvs,
+    clear_awdl_service_tlvs,
+    ensure_interface_up,
+    ensure_peer_neighbor,
+    get_interface_info,
+    read_awdl_service_peers,
+    read_awdl_status,
+    set_awdl_arpa,
+    set_awdl_service_tlvs,
+)
+from .ble import BlueZAdvertiser, BlueZWakeListener, build_wake_payload
+from .http_proto import AirDropClient, AirDropServer, IncomingOffer
+from .mdns import DEFAULT_AIRDROP_FLAGS, AirDropPeer, LinkLocalMdns
+
+LOG = logging.getLogger("aurora-airdrop")
+
+
+def _prompt_accept(offer: IncomingOffer) -> bool:
+    names = ", ".join(f.get("FileName", "?") for f in offer.files)
+    if not names and offer.items:
+        names = f"{len(offer.items)} item(s)"
+    names = names or "(empty)"
+    if not sys.stdin.isatty():
+        LOG.info("Incoming offer from %s (%s): %s -> auto-declined (non-interactive)",
+                 offer.sender_name, offer.sender_model, names)
+        return False
+    reply = input(
+        f"Accept AirDrop from {offer.sender_name} ({offer.sender_model}): {names}? [y/N] "
+    ).strip().lower()
+    return reply in ("y", "yes")
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    info = get_interface_info(args.interface)
+    if not info:
+        print(f"{args.interface}: not found")
+        return 1
+    print(f"interface: {info.name} (ifindex={info.ifindex})")
+    print(f"state:     {'up' if info.is_up else 'down'}")
+    print(f"mac:       {info.mac}")
+    print(f"ipv6:      {info.ipv6_link_local}")
+    drv_status = read_awdl_status()
+    if drv_status:
+        print("driver:")
+        for line in drv_status.splitlines():
+            print(f"  {line}")
+    return 0
+
+
+def boot_instance_id(host_label: str, boot_id_path: str = "/proc/sys/kernel/random/boot_id") -> str:
+    """A 12-hex AirDrop instance ID that stays the same for this boot.
+
+    A new random ID per receiver start made the iPhone list this machine twice
+    (2026-11-27: the old entry stays cached next to the new one). Keyed on the
+    boot ID, so every user and restart of the receiver uses the same one, and a
+    reboot changes it (no identifier that tracks the machine across boots).
+    """
+    try:
+        boot = Path(boot_id_path).read_text().strip()
+    except OSError:
+        return secrets.token_hex(6)
+    return hashlib.sha256(f"aurora-airdrop\0{boot}\0{host_label}".encode()).hexdigest()[:12]
+
+
+def cmd_receive(args: argparse.Namespace) -> int:
+    info = ensure_interface_up(args.interface)
+    if not info:
+        LOG.error("AWDL interface %s is not available", args.interface)
+        return 1
+
+    receive_dir = Path(args.dir).expanduser()
+    receive_dir.mkdir(parents=True, exist_ok=True)
+    cert_dir = Path(args.cert_dir).expanduser() if args.cert_dir else (
+        Path.home() / ".config" / "aurora-airdrop" / "tls"
+    )
+    computer_name = args.name or socket.gethostname()
+    host_label = computer_name.replace(" ", "-")
+    instance_id = args.instance_id or boot_instance_id(host_label)
+    set_awdl_arpa(host_label)
+
+    def ask_cb(offer: IncomingOffer) -> bool:
+        if args.auto_accept:
+            LOG.info("Auto-accepting transfer from %s (%d file(s), %d item(s))",
+                     offer.sender_name, len(offer.files), len(offer.items))
+            return True
+        return _prompt_accept(offer)
+
+    def _on_peer(peer: AirDropPeer) -> None:
+        ensure_peer_neighbor(info.name, peer.ipv6)
+
+    def _on_peer_addr(remote_ip: str) -> None:
+        ensure_peer_neighbor(info.name, remote_ip)
+
+    server = AirDropServer(
+        bind_ipv6=info.ipv6_link_local,
+        port=args.port,
+        ifindex=info.ifindex,
+        receive_dir=receive_dir,
+        computer_name=computer_name,
+        model_name=args.model,
+        ask_callback=ask_cb,
+        on_peer_addr=_on_peer_addr,
+        cert_dir=cert_dir,
+        keep_failed_dir=Path(args.keep_failed).expanduser() if args.keep_failed else None,
+    )
+    server.start()
+    try:
+        svc_tlvs = build_airdrop_service_tlvs(
+            instance_id=instance_id,
+            host_label=host_label,
+            port=server.actual_port,
+            flags=args.flags,
+        )
+        set_awdl_service_tlvs(svc_tlvs)
+    except ValueError as exc:
+        LOG.debug("Skipping AWDL service TLVs: %s", exc)
+    mdns = LinkLocalMdns(
+        ifname=info.name,
+        instance_id=instance_id,
+        host_label=host_label,
+        ipv6=info.ipv6_link_local,
+        port=server.actual_port,
+        flags=args.flags,
+        on_peer=_on_peer,
+    )
+    mdns.start()
+
+    wake_listener = BlueZWakeListener(
+        adapter_index=args.hci,
+        on_wake=lambda _payload: mdns.announce_burst(count=3, interval=0.2),
+    )
+    if not args.no_ble:
+        wake_listener.start()
+
+    stop = False
+
+    def _handle_sig(_signum, _frame) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    LOG.info(
+        "Listening on [%s%%%s]:%d as %s (id=%s, flags=%#x), saving to %s",
+        info.ipv6_link_local,
+        info.name,
+        server.actual_port,
+        computer_name,
+        instance_id,
+        args.flags,
+        receive_dir,
+    )
+    try:
+        while not stop:
+            time.sleep(0.5)
+    finally:
+        clear_awdl_service_tlvs()
+        wake_listener.stop()
+        mdns.stop()
+        server.stop()
+    return 0
+
+
+def _merge_discovered_peers(ifname: str, mdns_peers: list[AirDropPeer]) -> list[AirDropPeer]:
+    merged: dict[str, AirDropPeer] = {p.instance_id: p for p in mdns_peers}
+    for peer in read_awdl_service_peers(ifname=ifname):
+        if peer.instance_id not in merged:
+            ensure_peer_neighbor(ifname, peer.ipv6)
+            merged[peer.instance_id] = peer
+    return list(merged.values())
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    info = ensure_interface_up(args.interface)
+    if not info:
+        LOG.error("AWDL interface %s is not available", args.interface)
+        return 1
+
+    set_awdl_arpa(socket.gethostname())
+    ble = BlueZAdvertiser(adapter_index=args.hci)
+    if not args.no_ble:
+        ble.start(build_wake_payload(args.contacts or ()))
+
+    mdns = LinkLocalMdns(
+        ifname=info.name,
+        on_peer=lambda peer: ensure_peer_neighbor(info.name, peer.ipv6),
+    )
+    mdns.start()
+    try:
+        deadline = time.monotonic() + args.timeout
+        while time.monotonic() < deadline:
+            mdns.send_query()
+            time.sleep(1.0)
+        peers = _merge_discovered_peers(info.name, mdns.peers())
+    finally:
+        mdns.stop()
+        ble.stop()
+
+    if not peers:
+        print("No AirDrop peers discovered.")
+        return 0
+    for idx, peer in enumerate(peers, 1):
+        print(f"[{idx}] id={peer.instance_id} host={peer.host_name} addr=[{peer.ipv6}%{peer.ifname}]:{peer.port} flags=0x{peer.flags:x}")
+    return 0
+
+
+def _pick_by_model(info, peers, want: str, sender_name: str, model: str, window: float = 30.0):
+    """The first discovered peer whose /Discover reply names `want` (e.g. "iPhone").
+
+    One short /Discover per peer in turn, round after round until `window` s have passed: a phone
+    just woken over BLE can take a while to answer on AWDL, and it need not be the first peer.
+    `want` is matched against the model and the computer name: an iPhone's reply carries
+    only ReceiverComputerName and IsAirDropable, no model. A peer that
+    answered is not asked again; one that says it cannot take files now is skipped.
+    """
+    for peer in peers:
+        LOG.info("peer %s: host %s port %d flags 0x%x", peer.instance_id, peer.host_name,
+                 peer.port, peer.flags)
+    pending = list(peers)
+    answered: list = []
+    deadline = time.monotonic() + window
+    attempt = 0
+    while pending and time.monotonic() < deadline:
+        attempt += 1
+        for peer in list(pending):
+            if time.monotonic() >= deadline:
+                break
+            ensure_peer_neighbor(info.name, peer.ipv6)
+            client = AirDropClient(ipv6=peer.ipv6, port=peer.port, ifindex=info.ifindex,
+                                   sender_name=sender_name, sender_model=model, timeout=5.0)
+            try:
+                reply = client.discover()
+            except Exception as exc:
+                LOG.info("peer %s: /Discover attempt %d failed: %s", peer.instance_id, attempt, exc)
+                continue
+            finally:
+                client.close()
+            pending.remove(peer)
+            if not _discover_matches(reply, want, answered):
+                LOG.info("peer %s: /Discover model %r, not a match", peer.instance_id,
+                         reply.get("ReceiverModelName"))
+                continue
+            return peer
+        time.sleep(0.5)
+    if answered:
+        LOG.error("Peers that answered /Discover: %s", ", ".join(answered))
+    return None
+
+
+def _discover_matches(reply: dict, want: str, answered: list) -> bool:
+    """Whether a /Discover reply names `want` in its model or computer name and takes files."""
+    model = str(reply.get("ReceiverModelName") or "")
+    name = str(reply.get("ReceiverComputerName") or "")
+    takes_files = reply.get("IsAirDropable", True) is not False
+    answered.append(f"{name or '?'} ({model or 'no model'}{'' if takes_files else ', not taking files'})")
+    return takes_files and want.lower() in f"{model} {name}".lower()
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    paths = [Path(p) for p in args.files]
+    for p in paths:
+        if not p.exists():
+            LOG.error("File not found: %s", p)
+            return 1
+
+    info = ensure_interface_up(args.interface)
+    if not info:
+        LOG.error("AWDL interface %s is not available", args.interface)
+        return 1
+
+    sender_name = args.name or socket.gethostname()
+    set_awdl_arpa(sender_name)
+
+    if args.peer_ip:
+        target_ip = args.peer_ip
+        target_port = args.peer_port
+        ensure_peer_neighbor(info.name, target_ip)
+        return _send_to(args, info, paths, sender_name, target_ip, target_port)
+
+    # The BLE wake and our mDNS stay up until the transfer ends: a Mac sending keeps
+    # advertising through the whole connection (seen in captures); a phone that stops seeing the wake can drop
+    # its AWDL presence while we connect.
+    ble = BlueZAdvertiser(adapter_index=args.hci)
+    if not args.no_ble:
+        ble.start(build_wake_payload(args.contacts or ()))
+    mdns = LinkLocalMdns(
+        ifname=info.name,
+        on_peer=lambda peer: ensure_peer_neighbor(info.name, peer.ipv6),
+    )
+    mdns.start()
+    try:
+        deadline = time.monotonic() + args.timeout
+        peers = []
+        while time.monotonic() < deadline:
+            mdns.send_query()
+            peers = _merge_discovered_peers(info.name, mdns.peers())
+            if peers and not args.to_model:  # with --to-model, collect every peer first
+                break
+            time.sleep(0.8)
+        if not peers:
+            LOG.error("No AirDrop peers found on %s within %.1fs", args.interface, args.timeout)
+            return 1
+        peer = peers[0]
+        if args.to_model:
+            peer = _pick_by_model(info, peers, args.to_model, sender_name, args.model)
+            if peer is None:
+                LOG.error("No peer answered /Discover with a model or name containing %r", args.to_model)
+                return 1
+        if args.peer_id:
+            matched = [p for p in peers if p.instance_id == args.peer_id]
+            if not matched:
+                LOG.error("Peer %s not found", args.peer_id)
+                return 1
+            peer = matched[0]
+        ensure_peer_neighbor(info.name, peer.ipv6)
+        return _send_to(args, info, paths, sender_name, peer.ipv6, peer.port)
+    finally:
+        mdns.stop()
+        ble.stop()
+
+
+def _send_to(args, info, paths, sender_name: str, target_ip: str, target_port: int) -> int:
+    client = AirDropClient(
+        ipv6=target_ip,
+        port=target_port,
+        ifindex=info.ifindex,
+        sender_name=sender_name,
+        sender_model=args.model,
+    )
+    receiver = client.send_files(paths, args.upload_format)
+    LOG.info(
+        "Transfer complete to %s (%s)",
+        receiver.get("ReceiverComputerName", target_ip),
+        receiver.get("ReceiverModelName", "peer"),
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="aurora-airdrop",
+        description="Peer-to-peer file sharing over AWDL and BLE for Aurora Linux",
+    )
+    parser.add_argument("-i", "--interface", default="awdl0", help="AWDL network interface (default: awdl0)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="Show AWDL interface status")
+
+    p_recv = sub.add_parser("receive", help="Run AirDrop receiver daemon")
+    p_recv.add_argument("-d", "--dir", default="~/Downloads/AirDrop", help="Directory for received files")
+    p_recv.add_argument("-p", "--port", type=int, default=8770, help="HTTPS listen port (default: 8770)")
+    p_recv.add_argument("--name", default=None, help="Advertised computer name")
+    p_recv.add_argument("--model", default="MacBookAir", help="Advertised model name (default: MacBookAir)")
+    p_recv.add_argument("--cert-dir", default=None, help="Directory for TLS certificate/key")
+    p_recv.add_argument("--auto-accept", action="store_true", help="Accept incoming transfers without prompting")
+    p_recv.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake listener")
+    p_recv.add_argument("--no-ble", action="store_true", help="Disable BLE wake listener")
+    p_recv.add_argument("--flags", type=lambda v: int(v, 0), default=DEFAULT_AIRDROP_FLAGS,
+                        help="AirDrop receiver flags advertised in mDNS and the AWDL service TLVs "
+                             f"(default: {DEFAULT_AIRDROP_FLAGS:#x})")
+    p_recv.add_argument("--keep-failed", default=None,
+                        help="Directory to keep uploads that could not be unpacked (they are the sender's files)")
+    p_recv.add_argument("--instance-id", default=None,
+                        help="12-hex AirDrop instance ID (default: one per boot, the same for every run)")
+
+    p_disc = sub.add_parser("discover", help="Wake and discover nearby AirDrop peers")
+    p_disc.add_argument("-t", "--timeout", type=float, default=6.0, help="Discovery timeout in seconds")
+    p_disc.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake")
+    p_disc.add_argument("--no-ble", action="store_true", help="Do not transmit BLE proximity wake")
+    p_disc.add_argument("--contacts", action="append", default=[], help="Contact email/phone to hash into BLE wake")
+
+    p_send = sub.add_parser("send", help="Send files or directories to a nearby AirDrop peer")
+    p_send.add_argument("files", nargs="+", help="Files or directories to send")
+    p_send.add_argument("--peer-id", default=None, help="Target peer mDNS instance ID")
+    p_send.add_argument("--peer-ip", default=None, help="Direct target IPv6 address (skip mDNS)")
+    p_send.add_argument("--peer-port", type=int, default=8770, help="Target HTTPS port with --peer-ip")
+    p_send.add_argument("--name", default=None, help="Sender computer name")
+    p_send.add_argument("--model", default="MacBookAir", help="Sender model name (default: MacBookAir)")
+    p_send.add_argument("-t", "--timeout", type=float, default=8.0, help="Discovery timeout in seconds")
+    p_send.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake")
+    p_send.add_argument("--no-ble", action="store_true", help="Do not transmit BLE proximity wake")
+    p_send.add_argument("--contacts", action="append", default=[], help="Contact email/phone to hash into BLE wake")
+    p_send.add_argument("--to-model", default=None,
+                        help="Send to the first peer whose /Discover model or computer name contains this "
+                             "(an iPhone sends no model: give a part of its name)")
+    p_send.add_argument("--upload-format", choices=("gzip", "framed"), default="framed",
+                        help="Upload body: the iPhone's DVZip frames (default, chunked) or one gzip CPIO stream")
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s: %(message)s",
+    )
+    if args.command == "status":
+        return cmd_status(args)
+    if args.command == "receive":
+        return cmd_receive(args)
+    if args.command == "discover":
+        return cmd_discover(args)
+    if args.command == "send":
+        return cmd_send(args)
+    parser.error(f"unknown command: {args.command}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
