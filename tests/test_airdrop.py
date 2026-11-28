@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import gzip
 import io
+import json
 import os
 from pathlib import Path
 import stat
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -964,6 +966,37 @@ class QuicTransferLoopback(unittest.TestCase):
                 self.assertEqual(len(list((root / "h3").glob("*.json"))), 3)
             finally:
                 server.stop()
+
+    def test_unended_request_is_kept(self) -> None:
+        from aurora_airdrop.quic import AirDropQuicServer, H3Session, quic_available
+        if not quic_available():
+            self.skipTest("aioquic not installed")
+        from aurora_airdrop.http_proto import generate_self_signed_cert
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert, key = generate_self_signed_cert(root / "tls", "R")
+            ctx = SimpleNamespace(computer_name="R", model_name="MacBookAir", receive_dir=root / "recv",
+                                  ask_callback=lambda o: True, on_received=None, keep_failed_dir=None)
+            server = AirDropQuicServer("::1", "lo", 0, cert, key, ctx, log_dir=root / "h3")
+            server.start()
+            try:
+                sess = H3Session("::1", "lo", server.actual_port)
+                c = sess._client
+                sid = c._quic.get_next_available_stream_id()
+                c._http.send_headers(sid, [(b":method", b"POST"), (b":scheme", b"https"),
+                                           (b":authority", b"x"), (b":path", b"/Upload")])
+                c._http.send_data(sid, b"part of a body", end_stream=False)
+                c.transmit()
+                time.sleep(0.3)
+                sess.close()
+                time.sleep(0.3)
+            finally:
+                server.stop()
+            kept = [json.loads(p.read_text()) for p in (root / "h3").glob("*Upload.json")]
+            self.assertEqual(len(kept), 1)
+            self.assertFalse(kept[0]["stream_ended"])
+            self.assertEqual(kept[0]["body_len"], 14)
+            self.assertTrue((root / "h3" / "qlog").is_dir())
 
 
 if __name__ == "__main__":

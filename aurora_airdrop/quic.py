@@ -19,6 +19,7 @@ Needs aioquic (optional; the kit puts a vendored copy on PYTHONPATH).
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 from pathlib import Path
@@ -91,8 +92,9 @@ class _AirDropH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
             LOG.info("QUIC from %s: handshake done (%s)", self._peer_addr(),
                      getattr(event, "alpn_protocol", None))
         elif isinstance(event, ConnectionTerminated):
-            LOG.info("QUIC from %s: closed, error %s %r", self._peer_addr(), event.error_code,
-                     event.reason_phrase)
+            LOG.info("QUIC from %s: closed, error %s frame %s %r", self._peer_addr(), event.error_code,
+                     event.frame_type, event.reason_phrase)
+            self.keep_partial("the connection closed")
         if self._http is not None:
             for h3_event in self._http.handle_event(event):
                 self._h3_event(h3_event)
@@ -101,8 +103,9 @@ class _AirDropH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
                      event.stream_id, len(event.data), bytes(event.data[:64]).hex())
 
     def _peer_addr(self) -> str:
+        # the server shares one UDP socket (no peername): the address is the connection's network path
         try:
-            return str(self._transport.get_extra_info("peername")[0])  # type: ignore[attr-defined]
+            return str(self._quic._network_paths[0].addr[0])  # type: ignore[attr-defined]
         except Exception:
             return self._peer
 
@@ -117,6 +120,16 @@ class _AirDropH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
             req.body += event.data
             if event.stream_ended:
                 self._handle(event.stream_id)
+
+    def keep_partial(self, why: str) -> None:
+        """Requests whose stream never ended: kept too (a sender may hold back the end, as over TCP)."""
+        for sid, req in list(self._requests.items()):
+            hdrs = _Headers((k.decode("latin-1").lower(), v.decode("latin-1")) for k, v in req.headers)
+            LOG.info("HTTP/3 %s %s from %s: %d bytes, stream not ended when %s, after %.1f s",
+                     hdrs.get(":method", "?"), hdrs.get(":path", "?"), self._peer_addr(), len(req.body),
+                     why, time.monotonic() - req.started)
+            self._keep(sid, hdrs, bytes(req.body), partial=True)
+        self._requests.clear()
 
     def _handle(self, stream_id: int) -> None:
         req = self._requests.pop(stream_id)
@@ -147,7 +160,7 @@ class _AirDropH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
         self.transmit()
         LOG.info("HTTP/3 %s: answered %d (%d bytes)", path, status, len(body))
 
-    def _keep(self, stream_id: int, hdrs: dict, body: bytes) -> None:
+    def _keep(self, stream_id: int, hdrs: dict, body: bytes, partial: bool = False) -> None:
         """Every request as it came (results only: it holds the sender's records and files)."""
         if self.log_dir is None:
             return
@@ -155,8 +168,10 @@ class _AirDropH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
             self.log_dir.mkdir(parents=True, exist_ok=True)
             stem = self.log_dir / (f"h3-{time.strftime('%H%M%S')}-{secrets.token_hex(2)}-"
                                    f"s{stream_id}-{_safe(hdrs.get(':path', '?'))}")
+            stem = stem.with_name(stem.name.replace(".", "_"))  # with_suffix must not eat a dot in the path
             stem.with_suffix(".json").write_text(json.dumps(
-                {"peer": self._peer_addr(), "headers": dict(hdrs), "body_len": len(body)}, indent=1))
+                {"peer": self._peer_addr(), "headers": dict(hdrs), "body_len": len(body),
+                 "stream_ended": not partial}, indent=1))
             stem.with_suffix(".bin").write_bytes(body)
         except OSError as exc:
             LOG.debug("could not keep the HTTP/3 request: %s", exc)
@@ -191,20 +206,40 @@ class AirDropQuicServer:
         loop = asyncio.new_event_loop()
         self._loop = loop
         asyncio.set_event_loop(loop)
-        config = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN, max_datagram_frame_size=65536)
-        config.load_cert_chain(str(self.cert_path), str(self.key_path))
         proto = type("_Bound", (_AirDropH3Server,), {"ctx": self.ctx, "log_dir": self.log_dir})
         try:
-            self._server = loop.run_until_complete(
-                _quic_serve(self.bind, self.port, configuration=config, create_protocol=proto))
+            config = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN,
+                                       max_datagram_frame_size=65536)
+            config.load_cert_chain(str(self.cert_path), str(self.key_path))
+            if self.log_dir is not None:  # frames per connection (no payloads): close reasons, stream ends
+                from aioquic.quic.logger import QuicFileLogger
+                qlog = self.log_dir / "qlog"
+                qlog.mkdir(parents=True, exist_ok=True)
+                config.quic_logger = QuicFileLogger(str(qlog))
+            deadline = time.monotonic() + 5.0
+            while True:  # a link-local address is not bindable until duplicate address detection ends
+                try:
+                    self._server = loop.run_until_complete(
+                        _quic_serve(self.bind, self.port, configuration=config, create_protocol=proto))
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EADDRNOTAVAIL or time.monotonic() > deadline:
+                        raise
+                    LOG.info("HTTP/3: [%s] not usable yet (tentative?), again in 0.5 s", self.bind)
+                    time.sleep(0.5)
             sock = self._server._transport.get_extra_info("socket")  # type: ignore[attr-defined]
             self.actual_port = sock.getsockname()[1]
         except BaseException as exc:  # noqa: BLE001 - reported to start()
+            LOG.warning("HTTP/3 server on [%s]:%d did not start: %r", self.bind, self.port, exc)
             self._error = exc
             self._ready.set()
             return
+        LOG.info("HTTP/3 listening on [%s]:%d (UDP)", self.bind, self.actual_port)
         self._ready.set()
         loop.run_forever()
+        for proto_obj in list(getattr(self._server, "_protocols", {}).values()):
+            if hasattr(proto_obj, "keep_partial"):
+                proto_obj.keep_partial("the receiver stopped")
         self._server.close()
         loop.run_until_complete(asyncio.sleep(0.05))  # let the transport close
         loop.close()
