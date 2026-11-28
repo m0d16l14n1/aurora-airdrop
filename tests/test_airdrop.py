@@ -861,6 +861,30 @@ class BackgroundOnceTests(unittest.TestCase):
         self.assertEqual(seen, ["a", "b"])
 
 
+class QuicAdvertTests(unittest.TestCase):
+    def test_announcement_with_asquic(self) -> None:
+        pkt = build_service_announcement(instance_id="a1b2c3d4e5f6", host_label="aurora-j815",
+                                         ipv6="fe80::11:22ff:fe33:4455", port=8770,
+                                         quic_instance="5C5CF453-1B7F-4246-B4B6-8CACD2996360",
+                                         quic_port=63475)
+        parsed = parse_mdns_packet(pkt)
+        assert parsed is not None
+        self.assertEqual(len(extract_airdrop_peers(parsed, ifname="awdl0")), 1)
+        q = "5c5cf453-1b7f-4246-b4b6-8cacd2996360._asquic._udp.local."
+        srvs = {k.lower(): v for k, v in parsed.srvs.items()}
+        self.assertIn(q, srvs)
+        self.assertEqual(srvs[q][0].rstrip(".").lower(), "aurora-j815.local")
+        self.assertEqual(srvs[q][1], 63475)
+
+    def test_tlvs_with_asquic_fit(self) -> None:
+        plain = build_airdrop_service_tlvs(instance_id="a1b2c3d4e5f6", host_label="alarm", port=8770)
+        with_q = build_airdrop_service_tlvs(instance_id="a1b2c3d4e5f6", host_label="alarm", port=8770,
+                                            quic_instance="5C5CF453-1B7F-4246-B4B6-8CACD2996360")
+        self.assertLessEqual(len(with_q), 220)
+        self.assertTrue(with_q.startswith(plain))
+        self.assertIn(b"_asquic", with_q)
+
+
 class SessionWatchTests(unittest.TestCase):
     def _watch(self, status, slept, now):
         from aurora_airdrop.awdl import SessionWatch
@@ -911,6 +935,35 @@ class SessionWatchTests(unittest.TestCase):
         self.assertEqual(calls, ["clear"])
         now[0] = 35.5; w.poll()
         self.assertEqual(calls, ["clear", "publish"])
+
+
+class QuicTransferLoopback(unittest.TestCase):
+    def test_send_over_http3(self) -> None:
+        from aurora_airdrop.quic import AirDropQuicServer, make_quic_client, quic_available
+        if not quic_available():
+            self.skipTest("aioquic not installed")
+        from aurora_airdrop.http_proto import AirDropClient, generate_self_signed_cert
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "q.bin"
+            src.write_bytes(os.urandom(50000))
+            cert, key = generate_self_signed_cert(root / "tls", "R")
+            offers = []
+            ctx = SimpleNamespace(computer_name="R", model_name="MacBookAir", receive_dir=root / "recv",
+                                  ask_callback=lambda o: offers.append(o) or True, on_received=None,
+                                  keep_failed_dir=None)
+            server = AirDropQuicServer("::1", "lo", 0, cert, key, ctx, log_dir=root / "h3")
+            server.start()
+            try:
+                cls = make_quic_client(AirDropClient, "lo")
+                client = cls(ipv6="::1", port=server.actual_port, sender_name="S")
+                info = client.send_files([src])
+                self.assertEqual(info["ReceiverComputerName"], "R")
+                self.assertEqual(len(offers), 1)
+                self.assertEqual((root / "recv" / "q.bin").read_bytes(), src.read_bytes())
+                self.assertEqual(len(list((root / "h3").glob("*.json"))), 3)
+            finally:
+                server.stop()
 
 
 if __name__ == "__main__":

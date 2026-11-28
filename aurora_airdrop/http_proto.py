@@ -424,80 +424,22 @@ class _AirDropRequestHandler(BaseHTTPRequestHandler):
             self._send_empty(400)
             return
 
-        if self.path == "/Discover":
-            response = {
-                "ReceiverMediaCapabilities": MEDIA_CAPABILITIES_JSON,
-                "ReceiverComputerName": server.computer_name,
-                "ReceiverModelName": server.model_name,
-            }
-            self._send_plist(200, response)
+        if self.path == "/Upload" and self._body_how == "complete":
+            self._upload_answered_early(server, body, self.headers.get("Content-Encoding", ""))
             return
-
-        if self.path == "/Ask":
-            try:
-                req = plistlib.loads(body) if body else {}
-            except Exception:
-                self._send_empty(400)
-                return
-            _log_ask(req)
-            offer = IncomingOffer(
-                sender_name=str(req.get("SenderComputerName", "Unknown")),
-                sender_model=str(req.get("SenderModelName", "Unknown")),
-                files=list(req.get("Files", [])),
-                remote_addr=self.client_address[0],
-                items=list(req.get("Items", [])),
-            )
-            accepted = False
-            try:
-                accepted = bool(server.ask_callback(offer))
-            except Exception as exc:
-                LOG.warning("Ask callback raised error: %s", exc)
-            if not accepted:
-                self._send_empty(401)
-                return
-            self._send_plist(
-                200,
-                {
-                    "ReceiverModelName": server.model_name,
-                    "ReceiverComputerName": server.computer_name,
-                },
-            )
-            return
-
-        if self.path == "/Upload":
-            enc = self.headers.get("Content-Encoding", "")
-            LOG.info(
-                "Upload: %d bytes, Content-Type %r, Content-Encoding %r, Transfer-Encoding %r, "
-                "TotalBytes %r, body ended by %s after %.1f s, first bytes %s",
-                len(body), self.headers.get("Content-Type", ""), enc,
-                self.headers.get("Transfer-Encoding", ""), self.headers.get("TotalBytes"),
-                self._body_how, time.monotonic() - t0, body[:16].hex(),
-            )
-            if self._body_how == "complete":
-                self._upload_answered_early(server, body, enc)
-                return
-            if not body:
-                self._send_empty(200)
-                return
-            try:
-                extracted = extract_airdrop_archive(decode_upload_body(body, enc), server.receive_dir)
-            except Exception as exc:
-                LOG.warning("Upload extraction rejected: %s", exc)
-                if server.keep_failed_dir is not None:
-                    _keep_failed_upload(server.keep_failed_dir, self.headers, body)
-                self._send_empty(400)
-                return
-            LOG.info("Received %d file(s) into %s", len(extracted), server.receive_dir)
-            if server.on_received:
-                server.on_received(extracted)
-            self._send_empty(200)
-            return
-
-        self._send_empty(404)
+        status, payload = airdrop_response(server, self.path, self.headers, body,
+                                           self.client_address[0], how=self._body_how,
+                                           took=time.monotonic() - t0)
+        if payload is None:
+            self._send_empty(status)
+        else:
+            self._send_plist(status, payload)
 
     def _upload_answered_early(self, server, body: bytes, enc: str) -> None:
         """The archive came whole but the body did not end: keep the files, answer 200 now,
         then wait a while for the end chunk so the connection stays usable; else close it."""
+        LOG.info("Upload: %d bytes, TotalBytes %r, body ended by complete archive (no end chunk "
+                 "yet), first bytes %s", len(body), self.headers.get("TotalBytes"), body[:16].hex())
         try:
             extracted = extract_airdrop_archive(decode_upload_body(body, enc), server.receive_dir)
         except Exception as exc:
@@ -517,6 +459,64 @@ class _AirDropRequestHandler(BaseHTTPRequestHandler):
                  "ended" if ended else "still open (closing the connection)", time.monotonic() - t1)
         if not ended:
             self.close_connection = True
+
+
+def airdrop_response(ctx, path: str, headers, body: bytes, remote_addr: str,
+                     how: str = "", took: float = 0.0) -> tuple[int, Optional[dict]]:
+    """The receiver's answer to one AirDrop request, whatever carried it (HTTPS or HTTP/3).
+
+    ctx has computer_name, model_name, receive_dir, ask_callback, on_received and
+    keep_failed_dir. Returns the status and a plist payload (None: an empty body).
+    """
+    if path == "/Discover":
+        return 200, {
+            "ReceiverMediaCapabilities": MEDIA_CAPABILITIES_JSON,
+            "ReceiverComputerName": ctx.computer_name,
+            "ReceiverModelName": ctx.model_name,
+        }
+    if path == "/Ask":
+        try:
+            req = plistlib.loads(body) if body else {}
+        except Exception:
+            return 400, None
+        _log_ask(req)
+        offer = IncomingOffer(
+            sender_name=str(req.get("SenderComputerName", "Unknown")),
+            sender_model=str(req.get("SenderModelName", "Unknown")),
+            files=list(req.get("Files", [])),
+            remote_addr=remote_addr,
+            items=list(req.get("Items", [])),
+        )
+        accepted = False
+        try:
+            accepted = bool(ctx.ask_callback(offer))
+        except Exception as exc:
+            LOG.warning("Ask callback raised error: %s", exc)
+        if not accepted:
+            return 401, None
+        return 200, {"ReceiverModelName": ctx.model_name, "ReceiverComputerName": ctx.computer_name}
+    if path == "/Upload":
+        enc = headers.get("Content-Encoding", "") or ""
+        LOG.info(
+            "Upload: %d bytes, Content-Type %r, Content-Encoding %r, Transfer-Encoding %r, "
+            "TotalBytes %r, body ended by %s after %.1f s, first bytes %s",
+            len(body), headers.get("Content-Type", ""), enc, headers.get("Transfer-Encoding", ""),
+            headers.get("TotalBytes"), how, took, body[:16].hex(),
+        )
+        if not body:
+            return 200, None
+        try:
+            extracted = extract_airdrop_archive(decode_upload_body(body, enc), ctx.receive_dir)
+        except Exception as exc:
+            LOG.warning("Upload extraction rejected: %s", exc)
+            if ctx.keep_failed_dir is not None:
+                _keep_failed_upload(ctx.keep_failed_dir, headers, body)
+            return 400, None
+        LOG.info("Received %d file(s) into %s", len(extracted), ctx.receive_dir)
+        if ctx.on_received:
+            ctx.on_received(extracted)
+        return 200, None
+    return 404, None
 
 
 def _log_ask(req: dict) -> None:

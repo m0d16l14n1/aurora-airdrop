@@ -431,8 +431,12 @@ def build_airdrop_service_tlvs(
     host_label: str,
     port: int,
     flags: int = DEFAULT_AIRDROP_FLAGS,
+    quic_instance: Optional[str] = None,
 ) -> bytes:
-    """Build AWDL Service Response (0x02) TLVs for _airdrop._tcp.local."""
+    """Build AWDL Service Response (0x02) TLVs for _airdrop._tcp.local.
+
+    With quic_instance also the PTR of "<quic_instance>._asquic._udp.local." (a Mac adds only
+    the PTR for it: "service PTR advertise tlvLen 61" in its trace)."""
     clean_host = "".join(c if c.isalnum() or c == "-" else "-" for c in host_label.strip()).strip("-")[:63]
     if not clean_host:
         clean_host = "aurora"
@@ -451,6 +455,9 @@ def build_airdrop_service_tlvs(
             _pack_service_response_tlv(full_instance, TYPE_TXT, txt_rdata),
         ]
     )
+    if quic_instance:
+        q_full = f"{quic_instance}._asquic._udp.local."
+        tlvs += _pack_service_response_tlv("_asquic._udp.local.", TYPE_PTR, _encode_awdl_dns_name(q_full))
     if len(tlvs) > AWDL_SVC_TLVS_MAX:
         raise ValueError(f"AWDL service TLVs exceed {AWDL_SVC_TLVS_MAX} bytes ({len(tlvs)})")
     return tlvs

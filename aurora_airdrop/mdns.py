@@ -20,6 +20,7 @@ LOG = logging.getLogger(__name__)
 MDNS_IPV6_GROUP = "ff02::fb"
 MDNS_PORT = 5353
 AIRDROP_SERVICE = "_airdrop._tcp.local."
+ASQUIC_SERVICE = "_asquic._udp.local."
 
 # DNS record types & classes
 TYPE_A = 1
@@ -137,8 +138,13 @@ def build_service_announcement(
     port: int,
     flags: int = DEFAULT_AIRDROP_FLAGS,
     ttl: int = 120,
+    quic_instance: Optional[str] = None,
+    quic_port: int = 0,
 ) -> bytes:
-    """Build an mDNS response advertising _airdrop._tcp.local. (PTR+SRV+TXT+AAAA)."""
+    """Build an mDNS response advertising _airdrop._tcp.local. (PTR+SRV+TXT+AAAA).
+
+    With quic_instance and quic_port, also "<quic_instance>._asquic._udp.local." on the same
+    host, as a Mac's receiver does (UUID instance, empty TXT)."""
     full_instance = f"{instance_id}.{AIRDROP_SERVICE}"
     host_fqdn = f"{host_label}.local."
     txt_entry = f"flags={flags}".encode("ascii")
@@ -163,8 +169,20 @@ def build_service_announcement(
                      _nsec_rdata(full_instance, (TYPE_TXT, TYPE_SRV))),
         ]
     )
+    n_answers, n_additional = 4, 2
+    if quic_instance and quic_port:
+        q_full = f"{quic_instance}.{ASQUIC_SERVICE}"
+        answers += b"".join([
+            _pack_rr(ASQUIC_SERVICE, TYPE_PTR, CLASS_IN, ttl, encode_dns_name(q_full)),
+            _pack_rr(q_full, TYPE_SRV, CLASS_IN_FLUSH, ttl,
+                     struct.pack("!HHH", 0, 0, quic_port) + encode_dns_name(host_fqdn)),
+            _pack_rr(q_full, TYPE_TXT, CLASS_IN_FLUSH, ttl, b"\x00"),
+        ])
+        additional += _pack_rr(q_full, TYPE_NSEC, CLASS_IN_FLUSH, ttl,
+                               _nsec_rdata(q_full, (TYPE_TXT, TYPE_SRV)))
+        n_answers, n_additional = 7, 3
     # QR=1, AA=1 -> 0x8400
-    header = struct.pack("!HHHHHH", 0, 0x8400, 0, 4, 0, 2)
+    header = struct.pack("!HHHHHH", 0, 0x8400, 0, n_answers, 0, n_additional)
     return header + answers + additional
 
 
@@ -353,7 +371,11 @@ class LinkLocalMdns:
         on_peer: Optional[Callable[[AirDropPeer], None]] = None,
         reannounce_interval: float = 15.0,
         on_source: Optional[Callable[[str], None]] = None,
+        quic_instance: Optional[str] = None,
+        quic_port: int = 0,
     ) -> None:
+        self.quic_instance = quic_instance
+        self.quic_port = quic_port
         self.ifname = ifname
         self.ifindex = socket.if_nametoindex(ifname)
         self.instance_id = instance_id
@@ -417,6 +439,8 @@ class LinkLocalMdns:
             port=self.port,
             flags=self.flags,
             ttl=ttl,
+            quic_instance=self.quic_instance,
+            quic_port=self.quic_port,
         )
 
     def announce(self, ttl: int = 120, unicast_to: Optional[tuple] = None) -> None:
@@ -441,11 +465,21 @@ class LinkLocalMdns:
             if idx + 1 < count and not self._stop.is_set():
                 time.sleep(interval)
 
-    def send_query(self) -> None:
-        """Send an mDNS PTR query for _airdrop._tcp.local."""
+    def send_query(self, service: str = AIRDROP_SERVICE) -> None:
+        """Send an mDNS PTR query for _airdrop._tcp.local. (or another service)."""
         if not self._sock:
             return
-        self._send_multicast(build_ptr_query(AIRDROP_SERVICE))
+        self._send_multicast(build_ptr_query(service))
+
+    def asquic_endpoints(self, host: Optional[str] = None) -> list[tuple[str, str, int]]:
+        """(instance, SRV host, port) of every _asquic._udp service heard, or of one host's."""
+        with self._lock:
+            out = [(name.removesuffix("." + ASQUIC_SERVICE), h, port)
+                   for name, (h, port) in self._srvs.items() if name.endswith("." + ASQUIC_SERVICE)]
+        if host is not None:
+            want = host.rstrip(".").lower()
+            out = [e for e in out if e[1].rstrip(".").lower() == want]
+        return out
 
     def _send_multicast(self, payload: bytes) -> None:
         if not self._sock:
@@ -532,7 +566,9 @@ class LinkLocalMdns:
             if self._can_advertise():
                 full_inst = f"{self.instance_id}.{AIRDROP_SERVICE}".lower()
                 host_fqdn = f"{self.host_label}.local.".lower()
-                wanted_names = (AIRDROP_SERVICE, full_inst, host_fqdn)
+                wanted_names: tuple[str, ...] = (AIRDROP_SERVICE, full_inst, host_fqdn)
+                if self.quic_instance and self.quic_port:
+                    wanted_names += (ASQUIC_SERVICE, f"{self.quic_instance}.{ASQUIC_SERVICE}".lower())
                 # A and NSEC too: the answer carries the NSEC that says there is no A record
                 wanted_types = (TYPE_PTR, TYPE_SRV, TYPE_TXT, TYPE_AAAA, TYPE_A, TYPE_NSEC, TYPE_ANY)
                 wants_reply = any(
@@ -564,7 +600,8 @@ class LinkLocalMdns:
                 for svc_name, (txt_map, ttl) in parsed.txts.items():
                     if ttl > 0:
                         self._txts[svc_name] = txt_map
-                for target, ttl in parsed.ptrs.get(AIRDROP_SERVICE, []):
+                for target, ttl in (parsed.ptrs.get(AIRDROP_SERVICE, [])
+                                    + parsed.ptrs.get(ASQUIC_SERVICE, [])):
                     if ttl > 0 and target not in self._srvs:
                         followup_queries.append(build_record_query(target, TYPE_SRV))
                         followup_queries.append(build_record_query(target, TYPE_TXT))

@@ -15,6 +15,7 @@ import queue
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 from typing import Optional
 
@@ -192,6 +193,27 @@ def cmd_receive(args: argparse.Namespace) -> int:
         keep_failed_dir=Path(args.keep_failed).expanduser() if args.keep_failed else None,
     )
     server.start()
+    quic_server = None
+    quic_instance = None
+    if args.quic:
+        from .quic import AirDropQuicServer, quic_available
+        if not quic_available():
+            LOG.error("--quic needs aioquic (not importable); receiving over HTTPS only")
+        else:
+            quic_instance = args.quic_instance or str(uuid.uuid4()).upper()
+            ctx = SimpleNamespace(computer_name=computer_name, model_name=args.model,
+                                  receive_dir=receive_dir, ask_callback=ask_cb, on_received=None,
+                                  keep_failed_dir=Path(args.keep_failed).expanduser() if args.keep_failed else None)
+            try:
+                quic_server = AirDropQuicServer(
+                    info.ipv6_link_local, info.name, args.quic_port, server.cert_path, server.key_path, ctx,
+                    log_dir=Path(args.quic_log_dir).expanduser() if args.quic_log_dir else None)
+                quic_server.start()
+                LOG.info("HTTP/3 (QUIC) receiver on UDP port %d as %s._asquic._udp",
+                         quic_server.actual_port, quic_instance)
+            except Exception as exc:
+                LOG.error("HTTP/3 receiver did not start: %s", exc)
+                quic_server, quic_instance = None, None
     svc_tlvs = b""
     try:
         svc_tlvs = build_airdrop_service_tlvs(
@@ -199,6 +221,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
             host_label=host_label,
             port=server.actual_port,
             flags=args.flags,
+            quic_instance=quic_instance if args.quic_tlv else None,
         )
         set_awdl_service_tlvs(svc_tlvs)
     except ValueError as exc:
@@ -214,6 +237,8 @@ def cmd_receive(args: argparse.Namespace) -> int:
         # Every sender on the link gets a neighbor entry before its first SYN (no PEER_ADD: the
         # one unicast ring stays with whoever transfers)
         on_source=lambda ip: ensure_peer_neighbor(info.name, ip, register=False),
+        quic_instance=quic_instance,
+        quic_port=quic_server.actual_port if quic_server else 0,
     )
     mdns.start()
 
@@ -268,6 +293,8 @@ def cmd_receive(args: argparse.Namespace) -> int:
             time.sleep(0.5)
     finally:
         peer_hook.stop()
+        if quic_server is not None:
+            quic_server.stop()
         clear_awdl_service_tlvs()
         wake_listener.stop()
         mdns.stop()
@@ -457,14 +484,48 @@ def cmd_send(args: argparse.Namespace) -> int:
                 return 1
             peer = matched[0]
         ensure_peer_neighbor(info.name, peer.ipv6)
+        if args.transport in ("quic", "auto"):
+            quic_port = _find_asquic_port(mdns, peer, args.timeout)
+            if quic_port:
+                try:
+                    return _send_to(args, info, paths, sender_name, peer.ipv6, quic_port, quic=True)
+                except Exception as exc:
+                    if args.transport == "quic":
+                        raise
+                    LOG.warning("HTTP/3 send failed (%s); trying HTTPS", exc)
+            elif args.transport == "quic":
+                LOG.error("%s advertises no _asquic._udp service on host %s", peer.instance_id,
+                          peer.host_name)
+                return 1
         return _send_to(args, info, paths, sender_name, peer.ipv6, peer.port)
     finally:
         mdns.stop()
         ble.stop()
 
 
-def _send_to(args, info, paths, sender_name: str, target_ip: str, target_port: int) -> int:
-    client = AirDropClient(
+def _find_asquic_port(mdns: LinkLocalMdns, peer: AirDropPeer, timeout: float) -> int:
+    """The UDP port of the peer's _asquic._udp service: the one on its _airdrop SRV host."""
+    deadline = time.monotonic() + max(2.0, timeout)
+    while time.monotonic() < deadline:
+        found = mdns.asquic_endpoints(peer.host_name)
+        if found:
+            inst, host, port = found[0]
+            LOG.info("%s: _asquic._udp %s on %s port %d", peer.instance_id, inst, host, port)
+            return port
+        mdns.send_query("_asquic._udp.local.")
+        time.sleep(0.8)
+    LOG.info("%s: no _asquic._udp service heard (all: %s)", peer.instance_id, mdns.asquic_endpoints())
+    return 0
+
+
+def _send_to(args, info, paths, sender_name: str, target_ip: str, target_port: int,
+             quic: bool = False) -> int:
+    cls = AirDropClient
+    if quic:
+        from .quic import make_quic_client
+        cls = make_quic_client(AirDropClient, info.name)
+        LOG.info("Sending over HTTP/3 to [%s]:%d", target_ip, target_port)
+    client = cls(
         ipv6=target_ip,
         port=target_port,
         ifindex=info.ifindex,
@@ -508,6 +569,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_recv.add_argument("--flags", type=lambda v: int(v, 0), default=DEFAULT_AIRDROP_FLAGS,
                         help="AirDrop receiver flags advertised in mDNS and the AWDL service TLVs "
                              f"(default: {DEFAULT_AIRDROP_FLAGS:#x})")
+    p_recv.add_argument("--quic", action="store_true",
+                        help="Also receive over HTTP/3 (QUIC) and advertise <UUID>._asquic._udp (needs aioquic)")
+    p_recv.add_argument("--quic-port", type=int, default=0, help="UDP port for --quic (default: any)")
+    p_recv.add_argument("--quic-instance", default=None, help="_asquic._udp instance name (default: a new UUID)")
+    p_recv.add_argument("--quic-log-dir", default=None,
+                        help="Keep every HTTP/3 request (headers + body) here, for analysis")
+    p_recv.add_argument("--quic-tlv", action="store_true",
+                        help="With --quic, put the _asquic PTR in the AWDL service TLVs too")
     p_recv.add_argument("--keep-failed", default=None,
                         help="Directory to keep uploads that could not be unpacked (they are the sender's files)")
     p_recv.add_argument("--instance-id", default=None,
@@ -538,6 +607,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--to-model", default=None,
                         help="Send to the first peer whose /Discover model or computer name contains this "
                              "(an iPhone sends no model: give a part of its name)")
+    p_send.add_argument("--transport", choices=("tcp", "quic", "auto"), default="tcp",
+                        help="HTTPS (default), HTTP/3 to the peer's _asquic._udp service, or HTTP/3 "
+                             "falling back to HTTPS")
     p_send.add_argument("--upload-format", choices=("gzip", "framed"), default="framed",
                         help="Upload body: the iPhone's DVZip frames (default, chunked) or one gzip CPIO stream")
 
