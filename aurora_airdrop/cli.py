@@ -23,6 +23,7 @@ from .awdl import (
     build_airdrop_service_tlvs,
     clear_awdl_service_tlvs,
     ensure_interface_up,
+    SessionWatch,
     quiet_start,
     ensure_peer_neighbor,
     get_interface_info,
@@ -191,6 +192,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
         keep_failed_dir=Path(args.keep_failed).expanduser() if args.keep_failed else None,
     )
     server.start()
+    svc_tlvs = b""
     try:
         svc_tlvs = build_airdrop_service_tlvs(
             instance_id=instance_id,
@@ -248,8 +250,17 @@ def cmd_receive(args: argparse.Namespace) -> int:
     # a second of seeing our services and never answers our solicitations, and on_source fires
     # only after its first mDNS frame (its SYNs waited over 6 s in 20261128-094944).
     seeded: set[str] = set()
+
+    def _republish() -> None:
+        if svc_tlvs:
+            set_awdl_service_tlvs(svc_tlvs)
+        seeded.clear()  # peers come back on new addresses
+        mdns.announce_burst(count=3, interval=0.2)
+
+    session_watch = SessionWatch(clear_awdl_service_tlvs, _republish, quiet=args.quiet_start)
     try:
         while not stop:
+            session_watch.poll()
             for mac in read_awdl_link_peers():
                 if mac not in seeded:
                     seeded.add(mac)

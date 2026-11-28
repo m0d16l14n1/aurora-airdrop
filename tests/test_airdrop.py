@@ -861,5 +861,57 @@ class BackgroundOnceTests(unittest.TestCase):
         self.assertEqual(seen, ["a", "b"])
 
 
+class SessionWatchTests(unittest.TestCase):
+    def _watch(self, status, slept, now):
+        from aurora_airdrop.awdl import SessionWatch
+        calls = []
+        w = SessionWatch(lambda: calls.append("clear"), lambda: calls.append("publish"), quiet=20.0,
+                         read_status=lambda: status[0], slept=lambda: slept[0], now=lambda: now[0])
+        return w, calls
+
+    def test_counter(self) -> None:
+        from aurora_airdrop.awdl import awdl_status_counter
+        self.assertEqual(awdl_status_counter("active=1 starts=3 svc_tlvs=135", "starts"), 3)
+        self.assertIsNone(awdl_status_counter("active=1", "starts"))
+        self.assertIsNone(awdl_status_counter(None, "starts"))
+
+    def test_new_session_unpublishes_then_republishes(self) -> None:
+        status, slept, now = ["starts=2"], [0.0], [100.0]
+        w, calls = self._watch(status, slept, now)
+        w.poll()
+        self.assertEqual(calls, [])
+        status[0] = "starts=3"  # the driver restarted the session (after a resume)
+        w.poll()
+        self.assertEqual(calls, ["clear"])
+        now[0] = 110.0
+        w.poll()
+        self.assertEqual(calls, ["clear"])
+        now[0] = 120.5
+        w.poll()
+        self.assertEqual(calls, ["clear", "publish"])
+        w.poll()
+        self.assertEqual(calls, ["clear", "publish"])
+
+    def test_suspend_without_counter(self) -> None:
+        status, slept, now = [None], [5.0], [0.0]
+        w, calls = self._watch(status, slept, now)
+        slept[0] = 194.5  # 189.5 s of suspend (run 143609)
+        w.poll()
+        self.assertEqual(calls, ["clear"])
+        now[0] = 21.0
+        w.poll()
+        self.assertEqual(calls, ["clear", "publish"])
+
+    def test_restart_during_the_pause_extends_it(self) -> None:
+        status, slept, now = ["starts=1"], [0.0], [0.0]
+        w, calls = self._watch(status, slept, now)
+        status[0] = "starts=2"; w.poll()
+        now[0] = 15.0; status[0] = "starts=3"; w.poll()
+        now[0] = 25.0; w.poll()
+        self.assertEqual(calls, ["clear"])
+        now[0] = 35.5; w.poll()
+        self.assertEqual(calls, ["clear", "publish"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -304,6 +304,69 @@ def read_awdl_status(debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri
         return None
 
 
+def awdl_status_counter(text: Optional[str], name: str) -> Optional[int]:
+    """One "name=value" counter from awdl_status text (None when it is not there)."""
+    if not text:
+        return None
+    for word in text.split():
+        key, sep, value = word.partition("=")
+        if sep and key == name:
+            try:
+                return int(value, 0)
+            except ValueError:
+                return None
+    return None
+
+
+def _boot_minus_monotonic() -> float:
+    """Seconds the system spent suspended so far (CLOCK_BOOTTIME counts them, CLOCK_MONOTONIC not)."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
+class SessionWatch:
+    """Republishes our services when a new AWDL session starts under a running receiver.
+
+    Peers answered the sessions that began with nothing published and then added our services,
+    not the ones that began with them already in place (J815 runs 20261128-101959, -104531). After
+    a suspend the driver starts a new session with the old services in it (run 20261128-143609:
+    awdl_status starts 2 -> 3, svc_tlvs 135), and no peer asked us for anything in the next 90 s;
+    with the services off for 20 s and then back, the iPhone's /Discover came within 0.1 s.
+
+    poll() is called from the receive loop: on a new session (the driver's "starts" counter, or a
+    suspend seen in the clocks) it calls clear(), and @quiet seconds later republish().
+    """
+
+    def __init__(self, clear, republish, quiet: float = 20.0,
+                 read_status=read_awdl_status, slept=_boot_minus_monotonic,
+                 now=time.monotonic) -> None:
+        self._clear, self._republish, self.quiet = clear, republish, quiet
+        self._read, self._slept, self._now = read_status, slept, now
+        self._starts = awdl_status_counter(self._read(), "starts")
+        self._slept0 = self._slept()
+        self._until: Optional[float] = None
+
+    def poll(self) -> None:
+        why = None
+        starts = awdl_status_counter(self._read(), "starts")
+        if starts is not None and self._starts is not None and starts > self._starts:
+            why = f"AWDL session restarted (starts {self._starts} -> {starts})"
+        if starts is not None:
+            self._starts = starts
+        slept = self._slept()
+        if slept - self._slept0 > 2.0:
+            why = why or f"resumed after {slept - self._slept0:.0f} s of suspend"
+        self._slept0 = slept
+        if why is not None and self.quiet > 0:
+            if self._until is None:
+                LOG.info("%s: nothing published for %.0f s, then the services again", why, self.quiet)
+                self._clear()
+            self._until = self._now() + self.quiet
+        if self._until is not None and self._now() >= self._until:
+            self._until = None
+            LOG.info("Publishing the services again in this AWDL session")
+            self._republish()
+
+
 def _encode_awdl_dns_name(name: str) -> bytes:
     """Encode a DNS-SD name using compact AWDL suffix pointers when possible."""
     lower = name.rstrip(".") + "."
