@@ -12,6 +12,7 @@ import signal
 import socket
 import sys
 import time
+import uuid
 from typing import Optional
 
 from .awdl import (
@@ -80,6 +81,20 @@ def boot_instance_id(host_label: str, boot_id_path: str = "/proc/sys/kernel/rand
     return hashlib.sha256(f"aurora-airdrop\0{boot}\0{host_label}".encode()).hexdigest()[:12]
 
 
+def host_label_for(arg: Optional[str], computer_name: str) -> str:
+    """The DNS label of our host name (SRV target, AAAA, the AWDL arpa TLV).
+
+    The computer name by default. "random" gives a new UUID for this run, as the Apple peers
+    on AWDL use (a Mac's SRV target changes between its AWDL sessions; seen in captures); the
+    name shown to the other side comes from /Discover, not from this label.
+    """
+    if arg == "random":
+        return str(uuid.uuid4())
+    if arg:
+        return arg
+    return computer_name.replace(" ", "-")
+
+
 def cmd_receive(args: argparse.Namespace) -> int:
     info = ensure_interface_up(args.interface)
     if not info:
@@ -92,8 +107,8 @@ def cmd_receive(args: argparse.Namespace) -> int:
         Path.home() / ".config" / "aurora-airdrop" / "tls"
     )
     computer_name = args.name or socket.gethostname()
-    host_label = computer_name.replace(" ", "-")
-    instance_id = args.instance_id or boot_instance_id(host_label)
+    host_label = host_label_for(args.host_label, computer_name)
+    instance_id = args.instance_id or boot_instance_id(computer_name.replace(" ", "-"))
     set_awdl_arpa(host_label)
 
     def ask_cb(offer: IncomingOffer) -> bool:
@@ -162,11 +177,12 @@ def cmd_receive(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
     LOG.info(
-        "Listening on [%s%%%s]:%d as %s (id=%s, flags=%#x), saving to %s",
+        "Listening on [%s%%%s]:%d as %s (host %s.local, id=%s, flags=%#x), saving to %s",
         info.ipv6_link_local,
         info.name,
         server.actual_port,
         computer_name,
+        host_label,
         instance_id,
         args.flags,
         receive_dir,
@@ -314,7 +330,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         return 1
 
     sender_name = args.name or socket.gethostname()
-    set_awdl_arpa(sender_name)
+    set_awdl_arpa(host_label_for(args.host_label, sender_name))
 
     if args.peer_ip:
         target_ip = args.peer_ip
@@ -416,6 +432,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Directory to keep uploads that could not be unpacked (they are the sender's files)")
     p_recv.add_argument("--instance-id", default=None,
                         help="12-hex AirDrop instance ID (default: one per boot, the same for every run)")
+    p_recv.add_argument("--host-label", default=None,
+                        help='Host name label for the SRV target, AAAA and AWDL arpa TLV (default: the computer '
+                             'name; "random": a new UUID for this run)')
 
     p_disc = sub.add_parser("discover", help="Wake and discover nearby AirDrop peers")
     p_disc.add_argument("-t", "--timeout", type=float, default=6.0, help="Discovery timeout in seconds")
@@ -430,6 +449,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--peer-port", type=int, default=8770, help="Target HTTPS port with --peer-ip")
     p_send.add_argument("--name", default=None, help="Sender computer name")
     p_send.add_argument("--model", default="MacBookAir", help="Sender model name (default: MacBookAir)")
+    p_send.add_argument("--host-label", default=None,
+                        help='Host name label for the AWDL arpa TLV (default: the computer name; "random": a new UUID)')
     p_send.add_argument("-t", "--timeout", type=float, default=8.0, help="Discovery timeout in seconds")
     p_send.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake")
     p_send.add_argument("--no-ble", action="store_true", help="Do not transmit BLE proximity wake")

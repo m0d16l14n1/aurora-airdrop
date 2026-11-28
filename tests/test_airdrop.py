@@ -21,7 +21,7 @@ from aurora_airdrop.archive import (
     pack_airdrop_archive,
     uti_for_path,
 )
-from aurora_airdrop.cli import _discover_matches, _pick_by_model, boot_instance_id
+from aurora_airdrop.cli import _discover_matches, _pick_by_model, boot_instance_id, build_parser, host_label_for
 from aurora_airdrop.awdl import (
     bring_interface_down,
     _find_peer_ctl,
@@ -633,6 +633,23 @@ class PickByModelTests(unittest.TestCase):
         self.assertIs(got, phone)
         # round 1 only knew the silent peer; in round 2 the flagged phone goes before it
         self.assertEqual(tried, ["fe80::1", "fe80::2"])
+
+
+
+
+class HostLabelTests(unittest.TestCase):
+    def test_default_explicit_and_random(self) -> None:
+        self.assertEqual(host_label_for(None, "my laptop"), "my-laptop")
+        self.assertEqual(host_label_for("box", "my laptop"), "box")
+        a, b = host_label_for("random", "x"), host_label_for("random", "x")
+        self.assertNotEqual(a, b)
+        self.assertEqual(len(a), 36)
+        self.assertLessEqual(len(build_airdrop_service_tlvs("0123456789ab", a, 8770)), 220)
+
+    def test_options_parse(self) -> None:
+        p = build_parser()
+        self.assertEqual(p.parse_args(["receive", "--host-label", "random"]).host_label, "random")
+        self.assertIsNone(p.parse_args(["send", "f"]).host_label)
 
 
 if __name__ == "__main__":
