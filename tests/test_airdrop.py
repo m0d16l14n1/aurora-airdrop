@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import os
 from pathlib import Path
 import stat
 import tempfile
@@ -249,8 +250,18 @@ class TestAwdlAddress(unittest.TestCase):
             disk_peers = read_awdl_service_peers(ifname="awdl0", debugfs_root=root)
             self.assertEqual(len(disk_peers), 1)
             self.assertEqual(disk_peers[0].instance_id, "a1b2c3d4e5f6")
-            self.assertTrue(clear_awdl_service_tlvs(debugfs_root=root))
-            self.assertEqual(svc_ctl.read_bytes(), b"")
+            # the driver clears on a zero-length write(); a buffered
+            # write_bytes(b"") would not issue one
+            writes: list[bytes] = []
+            real_write = os.write
+
+            def record(fd: int, data: bytes) -> int:
+                writes.append(bytes(data))
+                return real_write(fd, data)
+
+            with mock.patch("aurora_airdrop.awdl.os.write", side_effect=record):
+                self.assertTrue(clear_awdl_service_tlvs(debugfs_root=root))
+            self.assertEqual(writes, [b""])
 
 
 class TestMdns(unittest.TestCase):

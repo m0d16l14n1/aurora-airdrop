@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import os
 from pathlib import Path
 import socket
 import re
@@ -369,8 +370,25 @@ def set_awdl_service_tlvs(
 def clear_awdl_service_tlvs(
     debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri"),
 ) -> bool:
-    """Clear published AWDL over-the-air service TLVs."""
-    return set_awdl_service_tlvs(b"", debugfs_root=debugfs_root)
+    """Clear published AWDL over-the-air service TLVs.
+
+    The driver clears them on a zero-length write. A buffered file object
+    never issues one (Path.write_bytes(b"") only opens the file), so write
+    through the raw descriptor.
+    """
+    svc_ctl = _find_debugfs_file("awdl_service_tlvs", debugfs_root)
+    if svc_ctl is None:
+        return False
+    try:
+        fd = os.open(svc_ctl, os.O_WRONLY)
+        try:
+            os.write(fd, b"")
+        finally:
+            os.close(fd)
+        return True
+    except OSError as exc:
+        LOG.debug("awdl_service_tlvs clear failed: %s", exc)
+        return False
 
 
 def parse_awdl_services(text: str, ifname: str = "awdl0") -> list[AirDropPeer]:
