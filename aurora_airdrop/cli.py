@@ -216,6 +216,8 @@ def cmd_receive(args: argparse.Namespace) -> int:
                 quic_server, quic_instance = None, None
     svc_tlvs = b""
     try:
+        if args.no_service_tlvs:
+            raise ValueError("--no-service-tlvs: mDNS only")
         svc_tlvs = build_airdrop_service_tlvs(
             instance_id=instance_id,
             host_label=host_label,
@@ -225,7 +227,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
         )
         set_awdl_service_tlvs(svc_tlvs)
     except ValueError as exc:
-        LOG.debug("Skipping AWDL service TLVs: %s", exc)
+        (LOG.info if args.no_service_tlvs else LOG.debug)("Skipping AWDL service TLVs: %s", exc)
     mdns = LinkLocalMdns(
         ifname=info.name,
         instance_id=instance_id,
@@ -566,6 +568,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Take the AWDL interface down when the receiver stops (AirDrop off)")
     p_recv.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake listener")
     p_recv.add_argument("--no-ble", action="store_true", help="Disable BLE wake listener")
+    p_recv.add_argument("--no-service-tlvs", action="store_true",
+                        help="Never put our services in the AWDL frames (peers find us by mDNS only)")
     p_recv.add_argument("--flags", type=lambda v: int(v, 0), default=DEFAULT_AIRDROP_FLAGS,
                         help="AirDrop receiver flags advertised in mDNS and the AWDL service TLVs "
                              f"(default: {DEFAULT_AIRDROP_FLAGS:#x})")

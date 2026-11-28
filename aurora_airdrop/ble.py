@@ -338,7 +338,9 @@ class BlueZWakeListener:
         if now - self._last_wake < self.debounce_sec:
             return
         self._last_wake = now
-        LOG.info("Detected BLE proximity wake frame on hci%d", self.adapter_index)
+        # the hash slots tell one sender's frames from another's (each sender hashes its own contacts)
+        LOG.info("Detected BLE proximity wake frame on hci%d (v%d, hashes %s)", self.adapter_index,
+                 payload.version, ",".join(h.hex() for h in payload.hashes))
         if self.on_wake:
             try:
                 self.on_wake(payload)

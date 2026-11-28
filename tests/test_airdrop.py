@@ -665,6 +665,8 @@ class HostLabelTests(unittest.TestCase):
         p = build_parser()
         self.assertEqual(p.parse_args(["receive", "--host-label", "random"]).host_label, "random")
         self.assertIsNone(p.parse_args(["send", "f"]).host_label)
+        self.assertTrue(p.parse_args(["receive", "--no-service-tlvs"]).no_service_tlvs)
+        self.assertFalse(p.parse_args(["receive"]).no_service_tlvs)
 
 
 class LinkPeerTests(unittest.TestCase):
