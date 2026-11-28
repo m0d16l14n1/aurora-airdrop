@@ -11,6 +11,7 @@ import socket
 import re
 import struct
 import subprocess
+import time
 from typing import Optional
 
 from .mdns import (
@@ -169,6 +170,47 @@ def ensure_interface_up(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
     except (OSError, subprocess.SubprocessError) as exc:
         LOG.warning("Failed to configure %s via ip(8): %s", ifname, exc)
     return get_interface_info(ifname) or info
+
+
+def interface_admin_up(ifname: str = "awdl0") -> bool:
+    """True when the interface is administratively up (IFF_UP)."""
+    try:
+        return bool(int(Path(f"/sys/class/net/{ifname}/flags").read_text().strip(), 16) & 0x1)
+    except (OSError, ValueError):
+        return False
+
+
+def _set_ipv6_disabled(ifname: str, disabled: bool) -> None:
+    try:
+        Path(f"/proc/sys/net/ipv6/conf/{ifname}/disable_ipv6").write_text("1" if disabled else "0")
+    except OSError as exc:
+        LOG.debug("disable_ipv6 on %s: %s", ifname, exc)
+
+
+def quiet_start(ifname: str = "awdl0", seconds: float = 20.0,
+                debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri")) -> bool:
+    """Start a new AWDL session with nothing in it for a while, as the sessions peers answered began.
+
+    Only when the interface is down (a session we start ourselves): no service TLVs, the
+    driver's default host name, IPv6 off so nothing is sent; after @seconds IPv6 goes back on
+    in the same session. Returns True when it ran.
+    """
+    if seconds <= 0 or interface_admin_up(ifname):
+        return False
+    clear_awdl_service_tlvs(debugfs_root=debugfs_root)
+    set_awdl_arpa("aurora", debugfs_root=debugfs_root)
+    _set_ipv6_disabled(ifname, True)
+    try:
+        subprocess.run(["ip", "link", "set", "dev", ifname, "up"],
+                       capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOG.warning("Failed to bring %s up: %s", ifname, exc)
+        _set_ipv6_disabled(ifname, False)
+        return False
+    LOG.info("Quiet AWDL start: nothing published for %.0f s", seconds)
+    time.sleep(seconds)
+    _set_ipv6_disabled(ifname, False)
+    return True
 
 
 def bring_interface_down(ifname: str = "awdl0") -> bool:

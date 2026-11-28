@@ -20,6 +20,7 @@ from .awdl import (
     build_airdrop_service_tlvs,
     clear_awdl_service_tlvs,
     ensure_interface_up,
+    quiet_start,
     ensure_peer_neighbor,
     get_interface_info,
     mac_to_eui64_link_local,
@@ -98,6 +99,9 @@ def host_label_for(arg: Optional[str], computer_name: str) -> str:
 
 
 def cmd_receive(args: argparse.Namespace) -> int:
+    # Peers answered the sessions that began with nothing published, and mostly not the
+    # ones that began with our services in them (J815 runs 20261128-101959, -104531)
+    quiet_start(args.interface, args.quiet_start)
     info = ensure_interface_up(args.interface)
     if not info:
         LOG.error("AWDL interface %s is not available", args.interface)
@@ -431,6 +435,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_recv.add_argument("--model", default="MacBookAir", help="Advertised model name (default: MacBookAir)")
     p_recv.add_argument("--cert-dir", default=None, help="Directory for TLS certificate/key")
     p_recv.add_argument("--auto-accept", action="store_true", help="Accept incoming transfers without prompting")
+    p_recv.add_argument("--quiet-start", type=float, default=20.0, metavar="SECONDS",
+                        help="When the AWDL interface is down: bring it up with nothing published "
+                             "for SECONDS first (default 20; 0 = publish at once)")
     p_recv.add_argument("--down-on-exit", action="store_true",
                         help="Take the AWDL interface down when the receiver stops (AirDrop off)")
     p_recv.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake listener")
@@ -479,7 +486,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(levelname)s: %(message)s",
+        format="%(asctime)s.%(msecs)03d %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
     )
     if args.command == "status":
         return cmd_status(args)

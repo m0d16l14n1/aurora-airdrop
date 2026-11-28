@@ -29,6 +29,7 @@ from aurora_airdrop.awdl import (
     add_awdl_peer,
     build_airdrop_service_tlvs,
     clear_awdl_service_tlvs,
+    quiet_start,
     decode_awdl_dns_name,
     ensure_peer_neighbor,
     ipv6_eui64_to_mac,
@@ -673,6 +674,33 @@ class LinkPeerTests(unittest.TestCase):
                 "6,6,6,6,149,149\n")
         self.assertEqual(parse_awdl_link_peers(text), ["02:00:5e:00:00:01", "02:00:5e:00:00:02"])
 
+
+
+class QuietStartTests(unittest.TestCase):
+    def test_skipped_when_up_or_zero(self) -> None:
+        with mock.patch("aurora_airdrop.awdl.interface_admin_up", return_value=True), \
+                mock.patch("aurora_airdrop.awdl.subprocess.run") as run, \
+                mock.patch("aurora_airdrop.awdl.time.sleep") as sleep:
+            self.assertFalse(quiet_start("awdl0", 20))
+            self.assertFalse(quiet_start("awdl0", 0))
+            run.assert_not_called()
+            sleep.assert_not_called()
+
+    def test_quiet_then_ipv6_on(self) -> None:
+        order: list[str] = []
+        with mock.patch("aurora_airdrop.awdl.interface_admin_up", return_value=False), \
+                mock.patch("aurora_airdrop.awdl.clear_awdl_service_tlvs",
+                           side_effect=lambda **_: order.append("clear")), \
+                mock.patch("aurora_airdrop.awdl.set_awdl_arpa",
+                           side_effect=lambda name, **_: order.append("arpa " + name)), \
+                mock.patch("aurora_airdrop.awdl._set_ipv6_disabled",
+                           side_effect=lambda _i, d: order.append("v6 off" if d else "v6 on")), \
+                mock.patch("aurora_airdrop.awdl.subprocess.run",
+                           side_effect=lambda *a, **k: order.append("up")), \
+                mock.patch("aurora_airdrop.awdl.time.sleep",
+                           side_effect=lambda s: order.append(f"sleep {s:g}")):
+            self.assertTrue(quiet_start("awdl0", 20))
+        self.assertEqual(order, ["clear", "arpa aurora", "v6 off", "up", "sleep 20", "v6 on"])
 
 if __name__ == "__main__":
     unittest.main()
