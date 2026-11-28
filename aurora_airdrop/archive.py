@@ -358,6 +358,26 @@ def _cpio_entries(stream: io.BytesIO):
         yield mode, name, filesize, pad_data
 
 
+def upload_archive_complete(body: bytes, content_encoding: str = "") -> bool:
+    """Whether the upload body so far already holds the whole archive, up to its CPIO trailer.
+
+    A sender can stop after its last data and hold back the end of the chunked body (J815
+    run 20261128-143609: an iPhone and the M4, every byte ACKed, no end chunk for 23-75 s, the
+    sender then gave up), so the receiver checks this when the body stops arriving.
+    """
+    if not body:
+        return False
+    try:
+        stream = io.BytesIO(decode_upload_body(body, content_encoding))
+        for _mode, name, filesize, pad_data in _cpio_entries(stream):
+            if name == CPIO_TRAILER_NAME:
+                return True
+            _read_exact(stream, filesize + pad_data)
+    except (ValueError, EOFError, OSError, zlib.error, UnicodeDecodeError):
+        return False
+    return False
+
+
 def extract_airdrop_archive(
     archive_bytes: bytes,
     dest_dir: Path,

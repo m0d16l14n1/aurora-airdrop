@@ -20,9 +20,10 @@ from aurora_airdrop.archive import (
     extract_airdrop_archive,
     frame_zlib,
     pack_airdrop_archive,
+    upload_archive_complete,
     uti_for_path,
 )
-from aurora_airdrop.cli import _discover_matches, _pick_by_model, boot_instance_id, build_parser, host_label_for
+from aurora_airdrop.cli import BackgroundOnce, _discover_matches, _pick_by_model, boot_instance_id, build_parser, host_label_for
 from aurora_airdrop.awdl import (
     bring_interface_down,
     _find_peer_ctl,
@@ -701,6 +702,164 @@ class QuietStartTests(unittest.TestCase):
                            side_effect=lambda s: order.append(f"sleep {s:g}")):
             self.assertTrue(quiet_start("awdl0", 20))
         self.assertEqual(order, ["clear", "arpa aurora", "v6 off", "up", "sleep 20", "v6 on"])
+
+
+def _tls_client(port: int):
+    import socket as _s
+    import ssl as _ssl
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = _ssl.CERT_NONE
+    raw = _s.create_connection(("::1", port), timeout=10)
+    return ctx.wrap_socket(raw)
+
+
+def _read_response(sock) -> bytes:
+    data = b""
+    while b"\r\n\r\n" not in data:
+        part = sock.recv(4096)
+        if not part:
+            break
+        data += part
+    head, _, rest = data.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        if k.strip().lower() == b"content-length":
+            length = int(v)
+    while len(rest) < length:
+        rest += sock.recv(4096)
+    return head
+
+
+class UploadStallTests(unittest.TestCase):
+    """A sender that sends the whole archive and holds back the end chunk (J815 run 143609)."""
+
+    def _server(self, root: Path) -> AirDropServer:
+        server = AirDropServer(bind_ipv6="::1", port=0, ifindex=0, receive_dir=root / "recv",
+                               computer_name="R", cert_dir=root / "tls")
+        server.start()
+        return server
+
+    def _upload_head(self, body_len_hint: int = 0) -> bytes:
+        return (b"POST /Upload HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-dvzip\r\n"
+                b"Transfer-Encoding: chunked\r\nTotalBytes: 12\r\nConnection: keep-alive\r\n\r\n")
+
+    def _chunks(self, body: bytes) -> bytes:
+        out = b""
+        for i in range(0, len(body), 1000):
+            part = body[i:i + 1000]
+            out += f"{len(part):x}\r\n".encode() + part + b"\r\n"
+        return out
+
+    def test_archive_complete_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "a.txt"
+            src.write_bytes(os.urandom(3000))
+            body = frame_zlib(gzip.decompress(pack_airdrop_archive([src])))
+            self.assertTrue(upload_archive_complete(body))
+            self.assertFalse(upload_archive_complete(body[:len(body) // 2]))
+            self.assertFalse(upload_archive_complete(body[:-3]))
+            self.assertFalse(upload_archive_complete(b""))
+
+    def test_whole_archive_without_end_chunk_is_answered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "photo.bin"
+            src.write_bytes(os.urandom(20000))
+            body = frame_zlib(gzip.decompress(pack_airdrop_archive([src])))
+            server = self._server(root)
+            try:
+                sock = _tls_client(server.actual_port)
+                sock.sendall(self._upload_head() + self._chunks(body))
+                sock.settimeout(8)
+                head = _read_response(sock)
+                self.assertIn(b"200", head.split(b"\r\n")[0])
+                self.assertEqual((root / "recv" / "photo.bin").read_bytes(), src.read_bytes())
+                # the end chunk comes late: the connection is still good for the next request
+                sock.sendall(b"0\r\n\r\n")
+                sock.sendall(b"POST /Discover HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+                head = _read_response(sock)
+                self.assertIn(b"200", head.split(b"\r\n")[0])
+                sock.close()
+            finally:
+                server.stop()
+
+    def test_partial_archive_waits_for_more(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "photo.bin"
+            src.write_bytes(os.urandom(20000))
+            body = frame_zlib(gzip.decompress(pack_airdrop_archive([src])))
+            server = self._server(root)
+            try:
+                sock = _tls_client(server.actual_port)
+                sock.sendall(self._upload_head() + self._chunks(body[:5000]))
+                sock.settimeout(3.5)
+                with self.assertRaises(OSError):  # no answer: the archive is not whole
+                    sock.recv(100)
+                sock.settimeout(8)
+                sock.sendall(self._chunks(body[5000:]) + b"0\r\n\r\n")
+                head = _read_response(sock)
+                self.assertIn(b"200", head.split(b"\r\n")[0])
+                self.assertEqual((root / "recv" / "photo.bin").read_bytes(), src.read_bytes())
+                sock.close()
+            finally:
+                server.stop()
+
+    def test_pipelined_request_after_a_body(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = self._server(root)
+            try:
+                sock = _tls_client(server.actual_port)
+                one = b"POST /Discover HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"
+                sock.sendall(one + one)
+                sock.settimeout(8)
+                self.assertIn(b"200", _read_response(sock).split(b"\r\n")[0])
+                self.assertIn(b"200", _read_response(sock).split(b"\r\n")[0])
+                sock.close()
+            finally:
+                server.stop()
+
+    def test_stalled_handshake_does_not_block_others(self) -> None:
+        import socket as _s
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = self._server(root)
+            try:
+                idle = _s.create_connection(("::1", server.actual_port), timeout=10)  # no TLS hello
+                sock = _tls_client(server.actual_port)
+                sock.settimeout(5)
+                sock.sendall(b"POST /Discover HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+                self.assertIn(b"200", _read_response(sock).split(b"\r\n")[0])
+                sock.close()
+                idle.close()
+            finally:
+                server.stop()
+
+
+class BackgroundOnceTests(unittest.TestCase):
+    def test_once_per_key_in_the_interval(self) -> None:
+        import threading as _t
+        seen: list[str] = []
+        done = _t.Event()
+
+        def fn(key: str) -> None:
+            seen.append(key)
+            if len(seen) == 2:
+                done.set()
+
+        hook = BackgroundOnce(fn, min_interval=60.0)
+        try:
+            self.assertTrue(hook.submit("a"))
+            self.assertFalse(hook.submit("a"))
+            self.assertTrue(hook.submit("b"))
+            self.assertTrue(done.wait(5))
+        finally:
+            hook.stop()
+        self.assertEqual(seen, ["a", "b"])
+
 
 if __name__ == "__main__":
     unittest.main()

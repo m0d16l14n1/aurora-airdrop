@@ -12,11 +12,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import gzip
 import http.client
+import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 from pathlib import Path
 import plistlib
 import secrets
+import select
 import socket
 import ssl
 import subprocess
@@ -30,6 +32,7 @@ from .archive import (
     extract_airdrop_archive,
     frame_zlib,
     pack_airdrop_archive,
+    upload_archive_complete,
     uti_for_path,
 )
 
@@ -159,43 +162,235 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
         except BaseException:
             self.server_close()
             raise
-        if ssl_context is not None:
-            self.socket = ssl_context.wrap_socket(self.socket, server_side=True)
+        self.ssl_context = ssl_context
+
+    def finish_request(self, request, client_address) -> None:
+        """TLS handshake in the connection's own thread.
+
+        With the listening socket wrapped, every handshake ran inside accept() on the one
+        serving thread, so a peer that stalled in its handshake held back every later connection.
+        """
+        if self.ssl_context is None:
+            super().finish_request(request, client_address)
+            return
+        request.settimeout(TLS_HANDSHAKE_TIMEOUT)
+        try:
+            tls = self.ssl_context.wrap_socket(request, server_side=True)
+        except (OSError, ssl.SSLError) as exc:
+            LOG.debug("TLS handshake with %s failed: %s", client_address[0], exc)
+            return
+        try:
+            tls.settimeout(None)
+            self.RequestHandlerClass(tls, client_address, self)
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+
+
+TLS_HANDSHAKE_TIMEOUT = 20.0
+# The body stops arriving this long before the receiver checks whether the archive is whole.
+UPLOAD_STALL_CHECK = 1.5
+# After answering an upload early, how long the end of its body may still take to arrive.
+UPLOAD_TAIL_WAIT = 20.0
+MAX_BODY = 2 * 1024 * 1024 * 1024
+
+
+class _BodyReader:
+    """Reads a request body straight from the (TLS) socket, without blocking past a stall.
+
+    The handler's rfile is unbuffered (rbufsize 0), so nothing of the body sits in a Python
+    buffer that select() cannot see: the socket and the TLS layer's pending bytes are all of it.
+    """
+
+    def __init__(self, conn: socket.socket) -> None:
+        self.conn = conn
+        self.buf = bytearray()  # read from the socket, not consumed yet (the next request too)
+        self.eof = False
+        self.reset()
+
+    def reset(self) -> None:
+        """Per request: forget the last body (bytes already read stay in buf)."""
+        self.chunks: list[bytes] = []
+        self.size = 0
+        self._state = "size"  # size | data | crlf | trailer | done
+        self._remaining = 0
+        self._partial = bytearray()
+
+    def _readable(self, timeout: Optional[float]) -> bool:
+        pending = getattr(self.conn, "pending", None)
+        if pending is not None and pending() > 0:
+            return True
+        ready, _w, _x = select.select([self.conn], [], [], timeout)
+        return bool(ready)
+
+    def fill(self, timeout: Optional[float]) -> str:
+        """One read: "data", "idle" (nothing within timeout) or "eof"."""
+        if self.eof:
+            return "eof"
+        if not self._readable(timeout):
+            return "idle"
+        try:
+            data = self.conn.recv(65536)
+        except ssl.SSLWantReadError:
+            return "data"
+        except (ConnectionResetError, ssl.SSLEOFError):
+            data = b""
+        if not data:
+            self.eof = True
+            return "eof"
+        self.buf += data
+        return "data"
+
+    def read_exact(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            if self.fill(None) == "eof":
+                break
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def _parse(self) -> None:
+        while True:
+            if self._state in ("size", "trailer", "crlf"):
+                nl = self.buf.find(b"\n")
+                if nl < 0:
+                    return
+                line = bytes(self.buf[:nl + 1])
+                del self.buf[:nl + 1]
+                if self._state == "crlf":
+                    self._state = "size"
+                    if line.strip():
+                        raise ValueError(f"no CRLF after a chunk: {line[:16]!r}")
+                    continue
+                if self._state == "trailer":
+                    if line in (b"\r\n", b"\n"):
+                        self._state = "done"
+                        return
+                    continue
+                size_str = line.split(b";", 1)[0].strip()
+                if not size_str:
+                    continue
+                n = int(size_str, 16)
+                if n == 0:
+                    self._state = "trailer"
+                    continue
+                if self.size + n > MAX_BODY:
+                    raise ValueError("chunked body too large")
+                self._remaining = n
+                self._state = "data"
+            elif self._state == "data":
+                if not self.buf:
+                    return
+                take = min(self._remaining, len(self.buf))
+                self._partial += self.buf[:take]
+                del self.buf[:take]
+                self._remaining -= take
+                if self._remaining == 0:
+                    self.chunks.append(bytes(self._partial))
+                    self.size += len(self._partial)
+                    self._partial = bytearray()
+                    self._state = "crlf"
+            else:
+                return
+
+    def body(self) -> bytes:
+        return b"".join(self.chunks) + bytes(self._partial)
+
+    def read_chunked(self, on_stall: Optional[Callable[[bytes], bool]] = None,
+                     stall_after: float = UPLOAD_STALL_CHECK) -> str:
+        """Read chunks until the end chunk ("end"), EOF ("eof") or, when the body stalls and
+        on_stall says what came is enough, "complete" (the end chunk may still follow)."""
+        checked_at = -1
+        while True:
+            self._parse()
+            if self._state == "done":
+                return "end"
+            how = self.fill(stall_after if on_stall else None)
+            if how == "eof":
+                self._parse()
+                return "end" if self._state == "done" else "eof"
+            if how == "idle" and on_stall is not None:
+                have = self.size + len(self._partial)
+                if have != checked_at:
+                    checked_at = have
+                    if on_stall(self.body()):
+                        return "complete"
+
+    def drain_chunked(self, timeout: float) -> bool:
+        """After an early answer: consume the rest of the body; True once its end chunk came."""
+        deadline = time.monotonic() + timeout
+        while True:
+            self._parse()
+            if self._state == "done":
+                return True
+            left = deadline - time.monotonic()
+            if left <= 0 or self.fill(left) == "eof":
+                self._parse()
+                return self._state == "done"
+
+
+class _ReaderIO(io.RawIOBase):
+    """The handler's rfile: the request line and headers come out of the body reader's buffer
+    first, so bytes it read past a body (a pipelined request) are not lost."""
+
+    def __init__(self, reader: _BodyReader) -> None:
+        super().__init__()
+        self.reader = reader
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> int:
+        r = self.reader
+        if not r.buf and r.fill(None) == "eof":
+            return 0
+        n = min(len(b), len(r.buf))
+        b[:n] = r.buf[:n]
+        del r.buf[:n]
+        return n
 
 
 class _AirDropRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Unbuffered: the body reader polls the socket itself (see _BodyReader)
+    rbufsize = 0
+
+    def setup(self) -> None:
+        super().setup()
+        self._reader = _BodyReader(self.connection)
+        self.rfile = _ReaderIO(self._reader)
 
     def log_message(self, fmt: str, *args) -> None:
         LOG.debug("HTTPS %s: " + fmt, self.address_string(), *args)
 
     def _read_body(self) -> bytes:
+        self._body_how = "length"
+        self._body_reader = self._reader
+        self._reader.reset()
         cl = self.headers.get("Content-Length")
         if cl is not None:
             length = int(cl)
-            if length < 0 or length > 2 * 1024 * 1024 * 1024:
+            if length < 0 or length > MAX_BODY:
                 raise ValueError("invalid Content-Length")
-            return self.rfile.read(length)
+            return self._body_reader.read_exact(length)
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-            chunks: list[bytes] = []
-            while True:
-                line = self.rfile.readline()
-                if not line:
-                    break
-                size_str = line.split(b";", 1)[0].strip()
-                if not size_str:
-                    continue
-                size = int(size_str, 16)
-                if size == 0:
-                    # Drain all optional trailer headers until the terminating empty line.
-                    while True:
-                        trailer = self.rfile.readline()
-                        if not trailer or trailer in (b"\r\n", b"\n"):
-                            break
-                    break
-                chunks.append(self.rfile.read(size))
-                self.rfile.read(2)
-            return b"".join(chunks)
+            on_stall = None
+            if self.path == "/Upload":
+                enc = self.headers.get("Content-Encoding", "")
+                started = time.monotonic()
+
+                def on_stall(body: bytes) -> bool:
+                    whole = upload_archive_complete(body, enc)
+                    LOG.log(logging.INFO if whole else logging.DEBUG,
+                            "Upload stalled %.1f s after the start at %d bytes; archive %s",
+                            time.monotonic() - started, len(body),
+                            "complete: answering now" if whole else "not complete yet")
+                    return whole
+            self._body_how = self._body_reader.read_chunked(on_stall)
+            return self._body_reader.body()
+        self._body_how = "none"
         return b""
 
     def _send_plist(self, status: int, payload: dict) -> None:
@@ -213,11 +408,15 @@ class _AirDropRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         server: _IPv6ThreadingHTTPServer = self.server  # type: ignore[assignment]
+        t0 = time.monotonic()
         if server.on_peer_addr:
             try:
                 server.on_peer_addr(self.client_address[0])
             except Exception as exc:
                 LOG.debug("on_peer_addr hook error: %s", exc)
+            if time.monotonic() - t0 > 0.5:
+                LOG.warning("%s from %s: the peer hook took %.1f s before the body was read",
+                            self.path, self.client_address[0], time.monotonic() - t0)
         try:
             body = self._read_body()
         except Exception as exc:
@@ -268,10 +467,15 @@ class _AirDropRequestHandler(BaseHTTPRequestHandler):
         if self.path == "/Upload":
             enc = self.headers.get("Content-Encoding", "")
             LOG.info(
-                "Upload: %d bytes, Content-Type %r, Content-Encoding %r, Transfer-Encoding %r, first bytes %s",
+                "Upload: %d bytes, Content-Type %r, Content-Encoding %r, Transfer-Encoding %r, "
+                "TotalBytes %r, body ended by %s after %.1f s, first bytes %s",
                 len(body), self.headers.get("Content-Type", ""), enc,
-                self.headers.get("Transfer-Encoding", ""), body[:16].hex(),
+                self.headers.get("Transfer-Encoding", ""), self.headers.get("TotalBytes"),
+                self._body_how, time.monotonic() - t0, body[:16].hex(),
             )
+            if self._body_how == "complete":
+                self._upload_answered_early(server, body, enc)
+                return
             if not body:
                 self._send_empty(200)
                 return
@@ -290,6 +494,29 @@ class _AirDropRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_empty(404)
+
+    def _upload_answered_early(self, server, body: bytes, enc: str) -> None:
+        """The archive came whole but the body did not end: keep the files, answer 200 now,
+        then wait a while for the end chunk so the connection stays usable; else close it."""
+        try:
+            extracted = extract_airdrop_archive(decode_upload_body(body, enc), server.receive_dir)
+        except Exception as exc:
+            LOG.warning("Upload extraction rejected: %s", exc)
+            self._send_empty(400)
+            self.close_connection = True
+            return
+        LOG.info("Received %d file(s) into %s (answered before the end of the body)",
+                 len(extracted), server.receive_dir)
+        if server.on_received:
+            server.on_received(extracted)
+        self._send_empty(200)
+        self.wfile.flush()
+        t1 = time.monotonic()
+        ended = self._body_reader.drain_chunked(UPLOAD_TAIL_WAIT)
+        LOG.info("Upload body %s %.1f s after the answer",
+                 "ended" if ended else "still open (closing the connection)", time.monotonic() - t1)
+        if not ended:
+            self.close_connection = True
 
 
 def _log_ask(req: dict) -> None:

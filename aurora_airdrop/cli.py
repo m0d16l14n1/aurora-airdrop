@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import hashlib
 import logging
 from pathlib import Path
 import secrets
 import signal
 import socket
+import queue
 import sys
+import threading
 import time
 import uuid
 from typing import Optional
@@ -35,6 +38,47 @@ from .http_proto import AirDropClient, AirDropServer, IncomingOffer
 from .mdns import DEFAULT_AIRDROP_FLAGS, AirDropPeer, LinkLocalMdns
 
 LOG = logging.getLogger("aurora-airdrop")
+
+
+class BackgroundOnce:
+    """Runs fn(key) on one worker thread, at most once per key within min_interval seconds."""
+
+    def __init__(self, fn, min_interval: float = 10.0) -> None:
+        self.fn = fn
+        self.min_interval = min_interval
+        self._last: dict[str, float] = {}
+        self._q: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, name="peer-hook", daemon=True)
+        self._thread.start()
+
+    def submit(self, key: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            last = self._last.get(key)
+            if last is not None and now - last < self.min_interval:
+                return False
+            self._last[key] = now
+        self._q.put(key)
+        return True
+
+    def _run(self) -> None:
+        while True:
+            key = self._q.get()
+            if key is None:
+                return
+            t0 = time.monotonic()
+            try:
+                self.fn(key)
+            except Exception as exc:
+                LOG.debug("background hook for %s failed: %s", key, exc)
+            took = time.monotonic() - t0
+            if took > 1.0:
+                LOG.warning("peer registration for %s took %.1f s", key, took)
+
+    def stop(self) -> None:
+        self._q.put(None)
+        self._thread.join(timeout=2.0)
 
 
 def _prompt_accept(offer: IncomingOffer) -> bool:
@@ -127,8 +171,12 @@ def cmd_receive(args: argparse.Namespace) -> int:
     def _on_peer(peer: AirDropPeer) -> None:
         ensure_peer_neighbor(info.name, peer.ipv6)
 
+    # Off the request thread: the driver write waits on its lock, and the body must be read
+    # whatever it does (each POST used to call it before its body was read)
+    peer_hook = BackgroundOnce(lambda ip: ensure_peer_neighbor(info.name, ip), min_interval=10.0)
+
     def _on_peer_addr(remote_ip: str) -> None:
-        ensure_peer_neighbor(info.name, remote_ip)
+        peer_hook.submit(remote_ip)
 
     server = AirDropServer(
         bind_ipv6=info.ipv6_link_local,
@@ -182,6 +230,9 @@ def cmd_receive(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
+    # `kill -USR1` writes every thread's stack to stderr (the kit does before it stops a receiver
+    # that still has a connection open)
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     LOG.info(
         "Listening on [%s%%%s]:%d as %s (host %s.local, id=%s, flags=%#x), saving to %s",
         info.ipv6_link_local,
@@ -205,6 +256,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
                     ensure_peer_neighbor(info.name, mac_to_eui64_link_local(mac), mac=mac, register=False)
             time.sleep(0.5)
     finally:
+        peer_hook.stop()
         clear_awdl_service_tlvs()
         wake_listener.stop()
         mdns.stop()
