@@ -15,6 +15,7 @@ import time
 from typing import Optional
 
 from .awdl import (
+    bring_interface_down,
     build_airdrop_service_tlvs,
     clear_awdl_service_tlvs,
     ensure_interface_up,
@@ -175,6 +176,8 @@ def cmd_receive(args: argparse.Namespace) -> int:
         wake_listener.stop()
         mdns.stop()
         server.stop()
+        if args.down_on_exit:
+            bring_interface_down(info.name)
     return 0
 
 
@@ -371,6 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_recv.add_argument("--model", default="MacBookAir", help="Advertised model name (default: MacBookAir)")
     p_recv.add_argument("--cert-dir", default=None, help="Directory for TLS certificate/key")
     p_recv.add_argument("--auto-accept", action="store_true", help="Accept incoming transfers without prompting")
+    p_recv.add_argument("--down-on-exit", action="store_true",
+                        help="Take the AWDL interface down when the receiver stops (AirDrop off)")
     p_recv.add_argument("--hci", type=int, default=0, help="Bluetooth adapter index for BLE wake listener")
     p_recv.add_argument("--no-ble", action="store_true", help="Disable BLE wake listener")
     p_recv.add_argument("--flags", type=lambda v: int(v, 0), default=DEFAULT_AIRDROP_FLAGS,

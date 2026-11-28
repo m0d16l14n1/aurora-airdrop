@@ -4,7 +4,7 @@ After=network.target bluetooth.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/aurora-airdrop receive --interface awdl0 --dir %h/Downloads/AirDrop
+ExecStart=/usr/bin/aurora-airdrop receive --interface awdl0 --dir %h/Downloads/AirDrop --down-on-exit
 Restart=on-failure
 RestartSec=3
 

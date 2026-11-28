@@ -10,6 +10,7 @@ import stat
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 import zlib
 
 from aurora_airdrop.archive import (
@@ -22,6 +23,7 @@ from aurora_airdrop.archive import (
 )
 from aurora_airdrop.cli import _discover_matches, boot_instance_id
 from aurora_airdrop.awdl import (
+    bring_interface_down,
     _find_peer_ctl,
     add_awdl_peer,
     build_airdrop_service_tlvs,
@@ -121,6 +123,15 @@ class TestBleWake(unittest.TestCase):
 
 
 class TestAwdlAddress(unittest.TestCase):
+    def test_bring_interface_down(self) -> None:
+        ok = SimpleNamespace(returncode=0, stderr="")
+        with mock.patch("aurora_airdrop.awdl.subprocess.run", return_value=ok) as run:
+            self.assertTrue(bring_interface_down("awdl0"))
+        self.assertEqual(run.call_args.args[0], ["ip", "link", "set", "dev", "awdl0", "down"])
+        bad = SimpleNamespace(returncode=2, stderr="Operation not permitted")
+        with mock.patch("aurora_airdrop.awdl.subprocess.run", return_value=bad):
+            self.assertFalse(bring_interface_down("awdl0"))
+
     def test_mac_to_eui64(self) -> None:
         self.assertEqual(
             mac_to_eui64_link_local("02:11:22:33:44:55"),

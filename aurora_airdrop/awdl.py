@@ -169,6 +169,25 @@ def ensure_interface_up(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
     return get_interface_info(ifname) or info
 
 
+def bring_interface_down(ifname: str = "awdl0") -> bool:
+    """Take the AWDL interface down, which stops AWDL in the driver and the firmware."""
+    try:
+        res = subprocess.run(
+            ["ip", "link", "set", "dev", ifname, "down"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOG.warning("Failed to take %s down via ip(8): %s", ifname, exc)
+        return False
+    if res.returncode != 0:
+        LOG.warning("ip link set %s down: %s", ifname, res.stderr.strip())
+        return False
+    return True
+
+
 def _find_debugfs_file(name: str, debugfs_root: Path) -> Optional[Path]:
     """Locate a driver debugfs file (direct or per-PCI-device subdir)."""
     direct = debugfs_root / name
