@@ -22,6 +22,8 @@ from .awdl import (
     ensure_interface_up,
     ensure_peer_neighbor,
     get_interface_info,
+    mac_to_eui64_link_local,
+    read_awdl_link_peers,
     read_awdl_service_peers,
     read_awdl_status,
     set_awdl_arpa,
@@ -187,8 +189,16 @@ def cmd_receive(args: argparse.Namespace) -> int:
         args.flags,
         receive_dir,
     )
+    # Every AWDL peer the driver hears gets its neighbor entry at once: a Mac connects to us within
+    # a second of seeing our services and never answers our solicitations, and on_source fires
+    # only after its first mDNS frame (its SYNs waited over 6 s in 20261128-094944).
+    seeded: set[str] = set()
     try:
         while not stop:
+            for mac in read_awdl_link_peers():
+                if mac not in seeded:
+                    seeded.add(mac)
+                    ensure_peer_neighbor(info.name, mac_to_eui64_link_local(mac), mac=mac, register=False)
             time.sleep(0.5)
     finally:
         clear_awdl_service_tlvs()

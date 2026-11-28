@@ -652,5 +652,16 @@ class HostLabelTests(unittest.TestCase):
         self.assertIsNone(p.parse_args(["send", "f"]).host_label)
 
 
+class LinkPeerTests(unittest.TestCase):
+    def test_parse_awdl_link_peers(self) -> None:
+        from aurora_airdrop.awdl import parse_awdl_link_peers
+        text = ("02:00:5e:00:00:01 ring=27 sub=5860 comp=5860\n"
+                "seq 02:00:5e:00:00:02 age_ms=102 differs 149/128\n"
+                "seq 02:00:5e:00:00:04 age_ms=77345 differs 149/128\n"
+                "seq 02:00:5e:00:00:01 age_ms=12 differs 149/128\n"
+                "6,6,6,6,149,149\n")
+        self.assertEqual(parse_awdl_link_peers(text), ["02:00:5e:00:00:01", "02:00:5e:00:00:02"])
+
+
 if __name__ == "__main__":
     unittest.main()

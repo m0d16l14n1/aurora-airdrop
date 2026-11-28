@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import logging
 from pathlib import Path
 import socket
+import re
 import struct
 import subprocess
 from typing import Optional
@@ -471,6 +472,35 @@ def read_awdl_service_peers(
     except OSError:
         return []
     return parse_awdl_services(text, ifname=ifname)
+
+
+_LINK_PEER_RE = re.compile(r"^(?:seq )?((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\b(?:.*\bage_ms=(\d+))?", re.M)
+
+
+def parse_awdl_link_peers(text: str, max_age_ms: int = 30000) -> list[str]:
+    """The AWDL peers in the driver's awdl_peers listing (data peers and peer sequences), recent ones only."""
+    seen: list[str] = []
+    for m in _LINK_PEER_RE.finditer(text):
+        mac, age = m.group(1), m.group(2)
+        if age is not None and int(age) > max_age_ms:
+            continue
+        if mac not in seen and mac != "ff:ff:ff:ff:ff:ff":
+            seen.append(mac)
+    return seen
+
+
+def read_awdl_link_peers(
+    debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri"),
+    max_age_ms: int = 30000,
+) -> list[str]:
+    """The AWDL peers the driver hears now (MACs), from its awdl_peers file."""
+    peers_file = _find_debugfs_file("awdl_peers", debugfs_root)
+    if peers_file is None:
+        return []
+    try:
+        return parse_awdl_link_peers(peers_file.read_text(encoding="utf-8"), max_age_ms)
+    except OSError:
+        return []
 
 
 def ensure_peer_neighbor(
