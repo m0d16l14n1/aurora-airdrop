@@ -55,6 +55,17 @@ sudo python3 -m aurora_airdrop.cli -v send --to-model iPhone -t 8 photo.jpg
 
 Accept on the phone. If the phone refuses the default upload body, try `--upload-format gzip`.
 
+**A Mac** works the same way. To receive, start the receiver as above, then on the Mac drag a
+file from a Finder window onto this machine's name in Finder's AirDrop window. To send, keep
+the Mac's AirDrop window open and pick it with `--to-model Mac`:
+
+```bash
+sudo python3 -m aurora_airdrop.cli -v send --to-model Mac -t 8 notes.md
+```
+
+If a Mac shows this machine but its send never starts or keeps saying Waiting, while an
+iPhone gets through, quit and reopen Finder on the Mac (or restart it) and try again.
+
 When reporting, include your Mac model, the kernel commit, what was sent each way and whether it
 arrived, and `sudo cat /sys/kernel/debug/apple_centauri/*/awdl_status` after the transfer, with
 MAC addresses removed. Leave out file names and device names.
