@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""AirDrop HTTPS server and client over IPv6 link-local with binary plist payloads.
+"""AWDL HTTPS server and client over IPv6 link-local with binary plist payloads.
 
 Implements the three HTTP POST endpoints:
   - POST /Discover : capability exchange
@@ -27,11 +27,12 @@ import threading
 import time
 from typing import Callable, Optional, Sequence
 
+from .names import dns_label
 from .archive import (
     decode_upload_body,
-    extract_airdrop_archive,
+    extract_share_archive,
     frame_zlib,
-    pack_airdrop_archive,
+    pack_share_archive,
     upload_archive_complete,
     uti_for_path,
 )
@@ -53,16 +54,19 @@ class IncomingOffer:
     files: list[dict]
     remote_addr: str
     items: list[dict] = field(default_factory=list)
+    # The preview the sender attached (FileIcon: a JPEG or JPEG 2000 thumbnail), or b""
+    icon: bytes = b""
 
 
-def generate_self_signed_cert(cert_dir: Path, common_name: str = "aurora-airdrop") -> tuple[Path, Path]:
+def generate_self_signed_cert(cert_dir: Path, common_name: str = "aurora-awdl") -> tuple[Path, Path]:
     """Generate a local self-signed ECDSA TLS certificate using openssl(1)."""
     cert_dir.mkdir(parents=True, exist_ok=True)
     cert_path = cert_dir / "cert.pem"
     key_path = cert_dir / "key.pem"
     if cert_path.exists() and key_path.exists():
         return cert_path, key_path
-    san_label = "".join(c if c.isalnum() or c == "-" else "-" for c in common_name).strip("-") or "aurora"
+    # The subject is "/CN=<label>": a raw name with "/", "=" or "+" would break openssl's parsing
+    san_label = dns_label(common_name)
     base_cmd = [
         "openssl",
         "req",
@@ -79,7 +83,7 @@ def generate_self_signed_cert(cert_dir: Path, common_name: str = "aurora-airdrop
         "365",
         "-nodes",
         "-subj",
-        f"/CN={common_name}",
+        f"/CN={san_label}",
     ]
     ext_args = [
         "-addext",
@@ -352,7 +356,7 @@ class _ReaderIO(io.RawIOBase):
         return n
 
 
-class _AirDropRequestHandler(BaseHTTPRequestHandler):
+class _ShareRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # Unbuffered: the body reader polls the socket itself (see _BodyReader)
     rbufsize = 0
@@ -427,7 +431,7 @@ class _AirDropRequestHandler(BaseHTTPRequestHandler):
         if self.path == "/Upload" and self._body_how == "complete":
             self._upload_answered_early(server, body, self.headers.get("Content-Encoding", ""))
             return
-        status, payload = airdrop_response(server, self.path, self.headers, body,
+        status, payload = share_response(server, self.path, self.headers, body,
                                            self.client_address[0], how=self._body_how,
                                            took=time.monotonic() - t0)
         if payload is None:
@@ -441,7 +445,7 @@ class _AirDropRequestHandler(BaseHTTPRequestHandler):
         LOG.info("Upload: %d bytes, TotalBytes %r, body ended by complete archive (no end chunk "
                  "yet), first bytes %s", len(body), self.headers.get("TotalBytes"), body[:16].hex())
         try:
-            extracted = extract_airdrop_archive(decode_upload_body(body, enc), server.receive_dir)
+            extracted = extract_share_archive(decode_upload_body(body, enc), server.receive_dir)
         except Exception as exc:
             LOG.warning("Upload extraction rejected: %s", exc)
             self._send_empty(400)
@@ -461,9 +465,9 @@ class _AirDropRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
 
-def airdrop_response(ctx, path: str, headers, body: bytes, remote_addr: str,
+def share_response(ctx, path: str, headers, body: bytes, remote_addr: str,
                      how: str = "", took: float = 0.0) -> tuple[int, Optional[dict]]:
-    """The receiver's answer to one AirDrop request, whatever carried it (HTTPS or HTTP/3).
+    """The receiver's answer to one AWDL request, whatever carried it (HTTPS or HTTP/3).
 
     ctx has computer_name, model_name, receive_dir, ask_callback, on_received and
     keep_failed_dir. Returns the status and a plist payload (None: an empty body).
@@ -486,6 +490,7 @@ def airdrop_response(ctx, path: str, headers, body: bytes, remote_addr: str,
             files=list(req.get("Files", [])),
             remote_addr=remote_addr,
             items=list(req.get("Items", [])),
+            icon=_ask_icon(req),
         )
         accepted = False
         try:
@@ -506,7 +511,7 @@ def airdrop_response(ctx, path: str, headers, body: bytes, remote_addr: str,
         if not body:
             return 200, None
         try:
-            extracted = extract_airdrop_archive(decode_upload_body(body, enc), ctx.receive_dir)
+            extracted = extract_share_archive(decode_upload_body(body, enc), ctx.receive_dir)
         except Exception as exc:
             LOG.warning("Upload extraction rejected: %s", exc)
             if ctx.keep_failed_dir is not None:
@@ -515,8 +520,22 @@ def airdrop_response(ctx, path: str, headers, body: bytes, remote_addr: str,
         LOG.info("Received %d file(s) into %s", len(extracted), ctx.receive_dir)
         if ctx.on_received:
             ctx.on_received(extracted)
+        on_from = getattr(ctx, "on_received_from", None)
+        if on_from:
+            on_from(extracted, remote_addr)
         return 200, None
     return 404, None
+
+
+def _ask_icon(req: dict) -> bytes:
+    """The thumbnail of an /Ask: the request's FileIcon, else the first file's."""
+    icon = req.get("FileIcon")
+    if isinstance(icon, (bytes, bytearray)) and icon:
+        return bytes(icon)
+    for f in req.get("Files", []):
+        if isinstance(f, dict) and isinstance(f.get("FileIcon"), (bytes, bytearray)) and f["FileIcon"]:
+            return bytes(f["FileIcon"])
+    return b""
 
 
 def _log_ask(req: dict) -> None:
@@ -550,8 +569,8 @@ def _keep_failed_upload(keep: Path, headers, body: bytes) -> None:
         LOG.debug("could not keep the upload: %s", exc)
 
 
-class AirDropServer:
-    """HTTPS server accepting incoming AirDrop transfers over IPv6."""
+class ShareServer:
+    """HTTPS server accepting incoming AWDL transfers over IPv6."""
 
     def __init__(
         self,
@@ -566,8 +585,10 @@ class AirDropServer:
         on_peer_addr: Optional[Callable[[str], None]] = None,
         cert_dir: Optional[Path] = None,
         keep_failed_dir: Optional[Path] = None,
+        on_received_from: Optional[Callable[[list[Path], str], None]] = None,
     ) -> None:
         self.keep_failed_dir = keep_failed_dir
+        self.on_received_from = on_received_from
         self.bind_ipv6 = bind_ipv6
         self.port = port
         self.ifindex = ifindex
@@ -579,7 +600,7 @@ class AirDropServer:
         self.on_peer_addr = on_peer_addr
         self._tmp_cert_dir: Optional[tempfile.TemporaryDirectory] = None
         if cert_dir is None:
-            self._tmp_cert_dir = tempfile.TemporaryDirectory(prefix="aurora-airdrop-tls-")
+            self._tmp_cert_dir = tempfile.TemporaryDirectory(prefix="aurora-awdl-tls-")
             cert_dir = Path(self._tmp_cert_dir.name)
         self.cert_path, self.key_path = generate_self_signed_cert(cert_dir, computer_name)
         self._httpd: Optional[_IPv6ThreadingHTTPServer] = None
@@ -598,7 +619,7 @@ class AirDropServer:
         addr = (self.bind_ipv6, self.port, 0, self.ifindex)
         self._httpd = _IPv6ThreadingHTTPServer(
             addr,
-            _AirDropRequestHandler,
+            _ShareRequestHandler,
             computer_name=self.computer_name,
             model_name=self.model_name,
             receive_dir=self.receive_dir,
@@ -608,10 +629,11 @@ class AirDropServer:
             ssl_context=ctx,
             keep_failed_dir=self.keep_failed_dir,
         )
+        self._httpd.on_received_from = self.on_received_from
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
             kwargs={"poll_interval": 0.2},
-            name="airdrop-https",
+            name="awdl-https",
             daemon=True,
         )
         self._thread.start()
@@ -667,8 +689,8 @@ class _ScopedHTTPSConnection(http.client.HTTPSConnection):
         LOG.debug("TLS up in %.2f s (%s)", time.monotonic() - t1, self.sock.version())
 
 
-class AirDropClient:
-    """Client for /Discover, /Ask, and /Upload against an AirDrop receiver."""
+class ShareClient:
+    """Client for /Discover, /Ask, and /Upload against an AWDL receiver."""
 
     def __init__(
         self,
@@ -688,7 +710,7 @@ class AirDropClient:
         self.sender_id = sender_id or secrets.token_hex(6)
         self.timeout = timeout
         self._conn: Optional[_ScopedHTTPSConnection] = None
-        # AirDrop peers use ephemeral self-signed certs over link-local AWDL.
+        # AWDL peers use ephemeral self-signed certs over link-local AWDL.
         self._ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self._ssl_ctx.check_hostname = False
         self._ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -788,14 +810,15 @@ class AirDropClient:
         LOG.info("/Ask: HTTP %d", status)
         return status == 200
 
-    def upload(self, paths: Sequence[Path], fmt: str = "framed") -> None:
+    def upload(self, paths: Sequence[Path], fmt: str = "framed",
+               progress: Optional[Callable[[int, int], None]] = None) -> None:
         """Pack files as odc CPIO and send via POST /Upload.
 
         fmt "framed": the iPhone's own upload (2026-11-27): length-prefixed zlib or stored frames,
         application/x-dvzip, chunked, with TotalBytes; an iPhone took this one and closed the
         connection on the gzip upload. "gzip": one gzip stream (older senders' format).
         """
-        archive = pack_airdrop_archive(paths)
+        archive = pack_share_archive(paths)
         if fmt == "gzip":
             status, _data = self._post("/Upload", archive, "application/x-cpio",
                                        timeout=max(self.timeout, 120.0))
@@ -807,7 +830,7 @@ class AirDropClient:
                 "TotalBytes": str(total),
                 "Content-Type": "application/x-dvzip",
                 "Connection": "keep-alive",
-            }, timeout=max(self.timeout, 120.0))
+            }, timeout=max(self.timeout, 120.0), progress=progress)
             archive = body
         else:
             raise ValueError(f"unknown upload format {fmt!r}")
@@ -815,14 +838,22 @@ class AirDropClient:
         if status != 200:
             raise RuntimeError(f"/Upload failed with HTTP {status}")
 
-    def _post_chunked(self, path: str, body: bytes, headers: dict, timeout: float) -> int:
-        """POST `body` with Transfer-Encoding: chunked (64 KiB chunks), as the iPhone does."""
+    def _post_chunked(self, path: str, body: bytes, headers: dict, timeout: float,
+                      progress: Optional[Callable[[int, int], None]] = None) -> int:
+        """POST `body` with Transfer-Encoding: chunked (64 KiB chunks), as the iPhone does.
+
+        progress(sent, total) is called after each chunk is handed to the socket."""
         conn = self._get_conn()
         conn.timeout = timeout
         if conn.sock is not None:
             conn.sock.settimeout(timeout)
         try:
-            chunks = (body[i:i + 0x10000] for i in range(0, len(body), 0x10000))
+            def _chunks():
+                for i in range(0, len(body), 0x10000):
+                    yield body[i:i + 0x10000]
+                    if progress is not None:
+                        progress(min(i + 0x10000, len(body)), len(body))
+            chunks = _chunks()
             conn.request("POST", path, body=chunks, headers=headers, encode_chunked=True)
             resp = conn.getresponse()
             data = resp.read()
@@ -835,14 +866,20 @@ class AirDropClient:
             self.close()
             raise
 
-    def send_files(self, paths: Sequence[Path], fmt: str = "framed") -> dict:
-        """Execute full Discover -> Ask -> Upload flow."""
+    def send_files(self, paths: Sequence[Path], fmt: str = "framed",
+                   on_asking: Optional[Callable[[dict], None]] = None,
+                   progress: Optional[Callable[[int, int], None]] = None) -> dict:
+        """Execute full Discover -> Ask -> Upload flow.
+
+        on_asking(discover_reply) is called before the /Ask (the receiver now shows its prompt)."""
         try:
             info = self.discover()
             LOG.info("/Discover: %s", {k: v for k, v in info.items() if not isinstance(v, (bytes, bytearray))})
+            if on_asking is not None:
+                on_asking(info)
             if not self.ask(paths):
                 raise PermissionError("Remote peer declined the transfer")
-            self.upload(paths, fmt)
+            self.upload(paths, fmt, progress=progress)
             return info
         finally:
             self.close()

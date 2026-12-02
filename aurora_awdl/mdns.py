@@ -19,7 +19,7 @@ LOG = logging.getLogger(__name__)
 
 MDNS_IPV6_GROUP = "ff02::fb"
 MDNS_PORT = 5353
-AIRDROP_SERVICE = "_airdrop._tcp.local."
+SHARE_SERVICE = "_airdrop._tcp.local."
 ASQUIC_SERVICE = "_asquic._udp.local."
 
 # DNS record types & classes
@@ -33,12 +33,12 @@ TYPE_ANY = 255
 CLASS_IN = 1
 CLASS_IN_FLUSH = 0x8001
 
-# Standard receiver capability flags advertised in the AirDrop TXT record.
-DEFAULT_AIRDROP_FLAGS = 0x03FB
+# Standard receiver capability flags advertised in the AWDL TXT record.
+DEFAULT_SHARE_FLAGS = 0x03FB
 
 
 @dataclass
-class AirDropPeer:
+class SharePeer:
     """A peer discovered via _airdrop._tcp.local. over AWDL."""
 
     instance_id: str
@@ -118,7 +118,7 @@ def _nsec_rdata(owner: str, types: tuple[int, ...]) -> bytes:
     return encode_dns_name(owner) + bytes([0, nbytes]) + bytes(bitmap)
 
 
-def build_ptr_query(service: str = AIRDROP_SERVICE, unicast_response: bool = False) -> bytes:
+def build_ptr_query(service: str = SHARE_SERVICE, unicast_response: bool = False) -> bytes:
     """Build an mDNS PTR query packet for _airdrop._tcp.local."""
     return build_record_query(service, TYPE_PTR, unicast_response=unicast_response)
 
@@ -136,7 +136,7 @@ def build_service_announcement(
     host_label: str,
     ipv6: str,
     port: int,
-    flags: int = DEFAULT_AIRDROP_FLAGS,
+    flags: int = DEFAULT_SHARE_FLAGS,
     ttl: int = 120,
     quic_instance: Optional[str] = None,
     quic_port: int = 0,
@@ -145,7 +145,7 @@ def build_service_announcement(
 
     With quic_instance and quic_port, also "<quic_instance>._asquic._udp.local." on the same
     host, as a Mac's receiver does (UUID instance, empty TXT)."""
-    full_instance = f"{instance_id}.{AIRDROP_SERVICE}"
+    full_instance = f"{instance_id}.{SHARE_SERVICE}"
     host_fqdn = f"{host_label}.local."
     txt_entry = f"flags={flags}".encode("ascii")
     txt_rdata = bytes([len(txt_entry)]) + txt_entry
@@ -154,7 +154,7 @@ def build_service_announcement(
 
     answers = b"".join(
         [
-            _pack_rr(AIRDROP_SERVICE, TYPE_PTR, CLASS_IN, ttl, encode_dns_name(full_instance)),
+            _pack_rr(SHARE_SERVICE, TYPE_PTR, CLASS_IN, ttl, encode_dns_name(full_instance)),
             _pack_rr(full_instance, TYPE_SRV, CLASS_IN_FLUSH, ttl, srv_rdata),
             _pack_rr(full_instance, TYPE_TXT, CLASS_IN_FLUSH, ttl, txt_rdata),
             _pack_rr(host_fqdn, TYPE_AAAA, CLASS_IN_FLUSH, ttl, aaaa_rdata),
@@ -295,14 +295,14 @@ def parse_mdns_packet(packet: bytes) -> Optional[ParsedMdnsPacket]:
     )
 
 
-def extract_airdrop_peers(
+def extract_share_peers(
     parsed: ParsedMdnsPacket,
     ifname: str = "awdl0",
     known_hosts: Optional[dict[str, str]] = None,
     known_srvs: Optional[dict[str, tuple[str, int]]] = None,
     known_txts: Optional[dict[str, dict[str, str]]] = None,
-) -> list[AirDropPeer]:
-    """Assemble AirDropPeer objects from a parsed mDNS packet plus cached records."""
+) -> list[SharePeer]:
+    """Assemble SharePeer objects from a parsed mDNS packet plus cached records."""
     host_ips = dict(known_hosts or {})
     for host, (ip, ttl) in parsed.aaaas.items():
         if ttl > 0:
@@ -320,13 +320,13 @@ def extract_airdrop_peers(
         if ttl > 0:
             txt_cache[svc_name] = txt_map
 
-    peers: list[AirDropPeer] = []
+    peers: list[SharePeer] = []
     service_instances: set[str] = set()
-    for target, ttl in parsed.ptrs.get(AIRDROP_SERVICE, []):
+    for target, ttl in parsed.ptrs.get(SHARE_SERVICE, []):
         if ttl > 0:
             service_instances.add(target)
     for svc_name in srv_map:
-        if svc_name.endswith("." + AIRDROP_SERVICE):
+        if svc_name.endswith("." + SHARE_SERVICE):
             service_instances.add(svc_name)
 
     for svc_name in service_instances:
@@ -342,9 +342,9 @@ def extract_airdrop_peers(
             flags_val = int(txt_map.get("flags", "0"), 0)
         except ValueError:
             flags_val = 0
-        instance_id = svc_name.removesuffix("." + AIRDROP_SERVICE)
+        instance_id = svc_name.removesuffix("." + SHARE_SERVICE)
         peers.append(
-            AirDropPeer(
+            SharePeer(
                 instance_id=instance_id,
                 service_name=svc_name,
                 host_name=host_name,
@@ -367,8 +367,8 @@ class LinkLocalMdns:
         host_label: Optional[str] = None,
         ipv6: Optional[str] = None,
         port: int = 0,
-        flags: int = DEFAULT_AIRDROP_FLAGS,
-        on_peer: Optional[Callable[[AirDropPeer], None]] = None,
+        flags: int = DEFAULT_SHARE_FLAGS,
+        on_peer: Optional[Callable[[SharePeer], None]] = None,
         reannounce_interval: float = 15.0,
         on_source: Optional[Callable[[str], None]] = None,
         quic_instance: Optional[str] = None,
@@ -394,7 +394,7 @@ class LinkLocalMdns:
         self._hosts: dict[str, str] = {}
         self._srvs: dict[str, tuple[str, int]] = {}
         self._txts: dict[str, dict[str, str]] = {}
-        self._peers: dict[str, AirDropPeer] = {}
+        self._peers: dict[str, SharePeer] = {}
         self._last_announce = 0.0
         self._pktinfo_enabled = False
 
@@ -465,7 +465,7 @@ class LinkLocalMdns:
             if idx + 1 < count and not self._stop.is_set():
                 time.sleep(interval)
 
-    def send_query(self, service: str = AIRDROP_SERVICE) -> None:
+    def send_query(self, service: str = SHARE_SERVICE) -> None:
         """Send an mDNS PTR query for _airdrop._tcp.local. (or another service)."""
         if not self._sock:
             return
@@ -489,7 +489,7 @@ class LinkLocalMdns:
         except OSError as exc:
             LOG.debug("mDNS multicast send failed on %s: %s", self.ifname, exc)
 
-    def peers(self) -> list[AirDropPeer]:
+    def peers(self) -> list[SharePeer]:
         """Return currently discovered peers."""
         with self._lock:
             return list(self._peers.values())
@@ -564,9 +564,9 @@ class LinkLocalMdns:
             if not parsed:
                 continue
             if self._can_advertise():
-                full_inst = f"{self.instance_id}.{AIRDROP_SERVICE}".lower()
+                full_inst = f"{self.instance_id}.{SHARE_SERVICE}".lower()
                 host_fqdn = f"{self.host_label}.local.".lower()
-                wanted_names: tuple[str, ...] = (AIRDROP_SERVICE, full_inst, host_fqdn)
+                wanted_names: tuple[str, ...] = (SHARE_SERVICE, full_inst, host_fqdn)
                 if self.quic_instance and self.quic_port:
                     wanted_names += (ASQUIC_SERVICE, f"{self.quic_instance}.{ASQUIC_SERVICE}".lower())
                 # A and NSEC too: the answer carries the NSEC that says there is no A record
@@ -595,17 +595,17 @@ class LinkLocalMdns:
                             followup_queries.append(build_record_query(host_name, TYPE_AAAA))
                     elif ttl == 0:
                         self._srvs.pop(svc_name, None)
-                        inst = svc_name.removesuffix("." + AIRDROP_SERVICE)
+                        inst = svc_name.removesuffix("." + SHARE_SERVICE)
                         self._peers.pop(inst, None)
                 for svc_name, (txt_map, ttl) in parsed.txts.items():
                     if ttl > 0:
                         self._txts[svc_name] = txt_map
-                for target, ttl in (parsed.ptrs.get(AIRDROP_SERVICE, [])
+                for target, ttl in (parsed.ptrs.get(SHARE_SERVICE, [])
                                     + parsed.ptrs.get(ASQUIC_SERVICE, [])):
                     if ttl > 0 and target not in self._srvs:
                         followup_queries.append(build_record_query(target, TYPE_SRV))
                         followup_queries.append(build_record_query(target, TYPE_TXT))
-                found = extract_airdrop_peers(
+                found = extract_share_peers(
                     parsed,
                     ifname=self.ifname,
                     known_hosts=self._hosts,

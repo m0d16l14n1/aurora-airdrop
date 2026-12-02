@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """POSIX odc (070707) CPIO + gzip archive builder/extractor and UTI mapping.
 
-Implements AirDrop's upload wire format (gzip-compressed POSIX portable ASCII
+Implements AWDL's upload wire format (gzip-compressed POSIX portable ASCII
 CPIO archive) with strict path-traversal and symlink-escape protection.
 
 Received uploads are also accepted as "application/x-dvzip", the form an
@@ -124,7 +124,7 @@ def _write_odc_entry(
         stream.write(data)
 
 
-def pack_airdrop_archive(paths: Sequence[Path]) -> bytes:
+def pack_share_archive(paths: Sequence[Path]) -> bytes:
     """Pack one or more files/directories into a gzipped POSIX odc CPIO archive."""
     buf = io.BytesIO()
     ino = 1
@@ -378,7 +378,7 @@ def upload_archive_complete(body: bytes, content_encoding: str = "") -> bool:
     return False
 
 
-def extract_airdrop_archive(
+def extract_share_archive(
     archive_bytes: bytes,
     dest_dir: Path,
     max_total_bytes: int = 2 * 1024 * 1024 * 1024,

@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=AWDL
+GenericName=Share with Apple devices nearby
+Comment=Send and receive files with iPhones, iPads and Macs nearby
+Exec=aurora-awdl-gtk %F
+Icon=org.aurora.Awdl
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=share;send;iphone;ipad;mac;awdl;wireless;
+StartupNotify=true
+DBusActivatable=false
+MimeType=application/octet-stream;image/jpeg;image/png;image/heic;video/mp4;video/quicktime;application/pdf;text/plain;
+Actions=send;
+
+[Desktop Action send]
+Name=Send Files with AWDL…
+Exec=aurora-awdl-gtk --send %F

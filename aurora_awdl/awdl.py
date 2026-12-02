@@ -14,13 +14,15 @@ import subprocess
 import time
 from typing import Optional
 
+from .names import dns_label
+
 from .mdns import (
-    AIRDROP_SERVICE,
-    DEFAULT_AIRDROP_FLAGS,
+    SHARE_SERVICE,
+    DEFAULT_SHARE_FLAGS,
     TYPE_PTR,
     TYPE_SRV,
     TYPE_TXT,
-    AirDropPeer,
+    SharePeer,
     parse_txt_record,
 )
 
@@ -169,7 +171,29 @@ def ensure_interface_up(ifname: str = "awdl0") -> Optional[InterfaceInfo]:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         LOG.warning("Failed to configure %s via ip(8): %s", ifname, exc)
+    _wait_address_usable(ifname, info.ipv6_link_local)
     return get_interface_info(ifname) or info
+
+
+def _wait_address_usable(ifname: str, addr: str, timeout: float = 4.0) -> None:
+    """Wait while the kernel still holds the link-local address as tentative.
+
+    Bringing the link up makes the kernel add the same EUI-64 address itself, with duplicate
+    address detection; "addr replace ... nodad" does not clear that flag, and bind() fails with
+    EADDRNOTAVAIL until detection ends (about a second).
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            out = subprocess.run(["ip", "-6", "-o", "addr", "show", "dev", ifname],
+                                 capture_output=True, text=True, timeout=5, check=False).stdout
+        except (OSError, subprocess.SubprocessError):
+            return
+        line = next((l for l in out.splitlines() if f" {addr}/" in l), "")
+        if line and "tentative" not in line:
+            return
+        time.sleep(0.2)
+    LOG.warning("%s on %s is still not usable after %.0f s", addr, ifname, timeout)
 
 
 def interface_admin_up(ifname: str = "awdl0") -> bool:
@@ -282,7 +306,7 @@ def set_awdl_arpa(hostname: str, debugfs_root: Path = Path("/sys/kernel/debug/ap
     if arpa_ctl is None:
         return False
     label = hostname.strip().removesuffix(".local.").removesuffix(".local")
-    label = "".join(c if c.isalnum() or c == "-" else "-" for c in label).strip("-")[:63]
+    label = dns_label(label, fallback="")
     if not label:
         return False
     try:
@@ -426,11 +450,11 @@ def _pack_service_response_tlv(name: str, dns_type: int, rdata: bytes) -> bytes:
     return struct.pack("<BH", AWDL_TLV_SERVICE_RESPONSE, len(body)) + body
 
 
-def build_airdrop_service_tlvs(
+def build_share_service_tlvs(
     instance_id: str,
     host_label: str,
     port: int,
-    flags: int = DEFAULT_AIRDROP_FLAGS,
+    flags: int = DEFAULT_SHARE_FLAGS,
     quic_instance: Optional[str] = None,
 ) -> bytes:
     """Build AWDL Service Response (0x02) TLVs for _airdrop._tcp.local.
@@ -440,7 +464,7 @@ def build_airdrop_service_tlvs(
     clean_host = "".join(c if c.isalnum() or c == "-" else "-" for c in host_label.strip()).strip("-")[:63]
     if not clean_host:
         clean_host = "aurora"
-    full_instance = f"{instance_id}.{AIRDROP_SERVICE}"
+    full_instance = f"{instance_id}.{SHARE_SERVICE}"
     host_fqdn = f"{clean_host}.local."
 
     ptr_rdata = _encode_awdl_dns_name(full_instance)
@@ -450,7 +474,7 @@ def build_airdrop_service_tlvs(
 
     tlvs = b"".join(
         [
-            _pack_service_response_tlv(AIRDROP_SERVICE, TYPE_PTR, ptr_rdata),
+            _pack_service_response_tlv(SHARE_SERVICE, TYPE_PTR, ptr_rdata),
             _pack_service_response_tlv(full_instance, TYPE_SRV, srv_rdata),
             _pack_service_response_tlv(full_instance, TYPE_TXT, txt_rdata),
         ]
@@ -503,8 +527,8 @@ def clear_awdl_service_tlvs(
         return False
 
 
-def parse_awdl_services(text: str, ifname: str = "awdl0") -> list[AirDropPeer]:
-    """Assemble AirDropPeer entries from driver debugfs awdl_services output."""
+def parse_awdl_services(text: str, ifname: str = "awdl0") -> list[SharePeer]:
+    """Assemble SharePeer entries from driver debugfs awdl_services output."""
     per_mac: dict[str, dict[str, object]] = {}
     for line in text.splitlines():
         fields: dict[str, str] = {}
@@ -536,7 +560,7 @@ def parse_awdl_services(text: str, ifname: str = "awdl0") -> list[AirDropPeer]:
         arpa = fields.get("arpa", "")
         if arpa and arpa != "-":
             slot["arpa"] = arpa
-        if dns_type == TYPE_PTR and name == AIRDROP_SERVICE:
+        if dns_type == TYPE_PTR and name == SHARE_SERVICE:
             target = decode_awdl_dns_name(rdata_raw).lower()
             if target:
                 slot["ptrs"].add(target)  # type: ignore[union-attr]
@@ -548,7 +572,7 @@ def parse_awdl_services(text: str, ifname: str = "awdl0") -> list[AirDropPeer]:
         elif dns_type == TYPE_TXT:
             slot["txts"][name] = parse_txt_record(rdata_raw)  # type: ignore[index]
 
-    peers: list[AirDropPeer] = []
+    peers: list[SharePeer] = []
     for mac, slot in per_mac.items():
         try:
             ipv6 = mac_to_eui64_link_local(mac)
@@ -560,7 +584,7 @@ def parse_awdl_services(text: str, ifname: str = "awdl0") -> list[AirDropPeer]:
         txts: dict[str, dict[str, str]] = slot["txts"]  # type: ignore[assignment]
         instances = set(ptrs)
         for svc_name in srvs:
-            if svc_name.endswith("." + AIRDROP_SERVICE):
+            if svc_name.endswith("." + SHARE_SERVICE):
                 instances.add(svc_name)
         for svc_name in sorted(instances):
             srv = srvs.get(svc_name)
@@ -574,9 +598,9 @@ def parse_awdl_services(text: str, ifname: str = "awdl0") -> list[AirDropPeer]:
                 flags_val = int(txt_map.get("flags", "0"), 0)
             except ValueError:
                 flags_val = 0
-            instance_id = svc_name.removesuffix("." + AIRDROP_SERVICE)
+            instance_id = svc_name.removesuffix("." + SHARE_SERVICE)
             peers.append(
-                AirDropPeer(
+                SharePeer(
                     instance_id=instance_id,
                     service_name=svc_name,
                     host_name=host_name,
@@ -592,8 +616,8 @@ def parse_awdl_services(text: str, ifname: str = "awdl0") -> list[AirDropPeer]:
 def read_awdl_service_peers(
     ifname: str = "awdl0",
     debugfs_root: Path = Path("/sys/kernel/debug/apple_centauri"),
-) -> list[AirDropPeer]:
-    """Read AirDrop peers discovered via AWDL MIF Service Response TLVs."""
+) -> list[SharePeer]:
+    """Read AWDL peers discovered via AWDL MIF Service Response TLVs."""
     svc_file = _find_debugfs_file("awdl_services", debugfs_root)
     if svc_file is None:
         return []

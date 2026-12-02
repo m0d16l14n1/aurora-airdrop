@@ -1,0 +1,29 @@
+[Unit]
+Description=AWDL file sharing (aurora-awdld)
+Documentation=https://github.com/m0d16l14n1/aurora-awdl
+After=network.target bluetooth.service
+# Only where the Wi-Fi driver gives an AWDL interface
+ConditionPathExists=/sys/class/net/awdl0
+
+[Service]
+Type=dbus
+BusName=org.aurora.Awdl1
+ExecStart=/usr/bin/aurora-awdld
+StateDirectory=aurora-awdl
+StateDirectoryMode=0711
+Restart=on-failure
+RestartSec=3
+# root for the interface, its neighbours, the driver's debugfs files and BlueZ management.
+# ProtectSystem=strict makes /home read-only too, so homes are listed in ReadWritePaths: received
+# files are moved there by a child that runs as the receiving user (aurora_awdl/mover.py);
+# the service itself never writes into one. /var/home is where Fedora Atomic keeps homes.
+ProtectSystem=strict
+ReadWritePaths=/proc/sys/net/ipv6/conf /sys/kernel/debug -/home -/var/home
+ProtectHome=no
+PrivateTmp=yes
+NoNewPrivileges=no
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_BLUETOOTH AF_PACKET
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

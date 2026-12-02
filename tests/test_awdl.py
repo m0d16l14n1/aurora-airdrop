@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Unit and end-to-end loopback integration tests for aurora-airdrop."""
+"""Unit and end-to-end loopback integration tests for aurora-awdl."""
 
 from __future__ import annotations
 
@@ -16,21 +16,21 @@ import unittest
 from unittest import mock
 import zlib
 
-from aurora_airdrop.archive import (
+from aurora_awdl.archive import (
     _write_odc_entry,
     decode_upload_body,
-    extract_airdrop_archive,
+    extract_share_archive,
     frame_zlib,
-    pack_airdrop_archive,
+    pack_share_archive,
     upload_archive_complete,
     uti_for_path,
 )
-from aurora_airdrop.cli import BackgroundOnce, _discover_matches, _pick_by_model, boot_instance_id, build_parser, host_label_for
-from aurora_airdrop.awdl import (
+from aurora_awdl.cli import BackgroundOnce, _discover_matches, _pick_by_model, boot_instance_id, build_parser, host_label_for
+from aurora_awdl.awdl import (
     bring_interface_down,
     _find_peer_ctl,
     add_awdl_peer,
-    build_airdrop_service_tlvs,
+    build_share_service_tlvs,
     clear_awdl_service_tlvs,
     quiet_start,
     decode_awdl_dns_name,
@@ -44,7 +44,7 @@ from aurora_airdrop.awdl import (
     set_awdl_arpa,
     set_awdl_service_tlvs,
 )
-from aurora_airdrop.ble import (
+from aurora_awdl.ble import (
     MANUFACTURER_ID,
     BlueZWakeListener,
     _parse_btmon_line,
@@ -53,15 +53,15 @@ from aurora_airdrop.ble import (
     parse_manufacturer_data,
     short_contact_hash,
 )
-from aurora_airdrop.http_proto import (
-    AirDropClient,
-    AirDropServer,
+from aurora_awdl.http_proto import (
+    ShareClient,
+    ShareServer,
     IncomingOffer,
     _ScopedHTTPSConnection,
 )
-from aurora_airdrop.mdns import (
-    AIRDROP_SERVICE,
-    DEFAULT_AIRDROP_FLAGS,
+from aurora_awdl.mdns import (
+    SHARE_SERVICE,
+    DEFAULT_SHARE_FLAGS,
     TYPE_AAAA,
     TYPE_SRV,
     TYPE_TXT,
@@ -69,7 +69,7 @@ from aurora_airdrop.mdns import (
     build_ptr_query,
     build_record_query,
     build_service_announcement,
-    extract_airdrop_peers,
+    extract_share_peers,
     parse_mdns_packet,
 )
 
@@ -133,26 +133,26 @@ class TestBleWake(unittest.TestCase):
 class TestAwdlAddress(unittest.TestCase):
     def test_peer_neighbor_permanent_without_register(self) -> None:
         ok = SimpleNamespace(returncode=0, stderr="")
-        with mock.patch("aurora_airdrop.awdl.subprocess.run", return_value=ok) as run, \
-                mock.patch("aurora_airdrop.awdl.add_awdl_peer") as add:
+        with mock.patch("aurora_awdl.awdl.subprocess.run", return_value=ok) as run, \
+                mock.patch("aurora_awdl.awdl.add_awdl_peer") as add:
             mac = ensure_peer_neighbor("awdl0", "fe80::200:5eff:fe00:3%awdl0", register=False)
         self.assertEqual(mac, "00:00:5e:00:00:03")
         add.assert_not_called()
         args = run.call_args.args[0]
         self.assertEqual(args[:5], ["ip", "-6", "neigh", "replace", "fe80::200:5eff:fe00:3"])
         self.assertEqual(args[-2:], ["nud", "permanent"])
-        with mock.patch("aurora_airdrop.awdl.subprocess.run", return_value=ok), \
-                mock.patch("aurora_airdrop.awdl.add_awdl_peer") as add:
+        with mock.patch("aurora_awdl.awdl.subprocess.run", return_value=ok), \
+                mock.patch("aurora_awdl.awdl.add_awdl_peer") as add:
             ensure_peer_neighbor("awdl0", "fe80::200:5eff:fe00:3")
         add.assert_called_once()
 
     def test_bring_interface_down(self) -> None:
         ok = SimpleNamespace(returncode=0, stderr="")
-        with mock.patch("aurora_airdrop.awdl.subprocess.run", return_value=ok) as run:
+        with mock.patch("aurora_awdl.awdl.subprocess.run", return_value=ok) as run:
             self.assertTrue(bring_interface_down("awdl0"))
         self.assertEqual(run.call_args.args[0], ["ip", "link", "set", "dev", "awdl0", "down"])
         bad = SimpleNamespace(returncode=2, stderr="Operation not permitted")
-        with mock.patch("aurora_airdrop.awdl.subprocess.run", return_value=bad):
+        with mock.patch("aurora_awdl.awdl.subprocess.run", return_value=bad):
             self.assertFalse(bring_interface_down("awdl0"))
 
     def test_mac_to_eui64(self) -> None:
@@ -203,11 +203,11 @@ class TestAwdlAddress(unittest.TestCase):
             self.assertEqual(_find_peer_ctl(root), direct)
 
     def test_awdl_service_response_tlvs_roundtrip(self) -> None:
-        tlvs = build_airdrop_service_tlvs(
+        tlvs = build_share_service_tlvs(
             instance_id="a1b2c3d4e5f6",
             host_label="aurora-j815",
             port=8770,
-            flags=DEFAULT_AIRDROP_FLAGS,
+            flags=DEFAULT_SHARE_FLAGS,
         )
         self.assertLessEqual(len(tlvs), 220)
         # Decode raw 0x02 TLVs into simulated kernel awdl_services debugfs lines.
@@ -238,7 +238,7 @@ class TestAwdlAddress(unittest.TestCase):
         self.assertEqual(peer.host_name, "aurora-j815.local.")
         self.assertEqual(peer.ipv6, "fe80::11:22ff:fe33:4455")
         self.assertEqual(peer.port, 8770)
-        self.assertEqual(peer.flags, DEFAULT_AIRDROP_FLAGS)
+        self.assertEqual(peer.flags, DEFAULT_SHARE_FLAGS)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -263,7 +263,7 @@ class TestAwdlAddress(unittest.TestCase):
                 writes.append(bytes(data))
                 return real_write(fd, data)
 
-            with mock.patch("aurora_airdrop.awdl.os.write", side_effect=record):
+            with mock.patch("aurora_awdl.awdl.os.write", side_effect=record):
                 self.assertTrue(clear_awdl_service_tlvs(debugfs_root=root))
             self.assertEqual(writes, [b""])
 
@@ -275,19 +275,19 @@ class TestMdns(unittest.TestCase):
             host_label="aurora-j815",
             ipv6="fe80::11:22ff:fe33:4455",
             port=8770,
-            flags=DEFAULT_AIRDROP_FLAGS,
+            flags=DEFAULT_SHARE_FLAGS,
         )
         parsed = parse_mdns_packet(pkt)
         self.assertIsNotNone(parsed)
         assert parsed is not None
         self.assertTrue(parsed.is_response)
-        peers = extract_airdrop_peers(parsed, ifname="awdl0")
+        peers = extract_share_peers(parsed, ifname="awdl0")
         self.assertEqual(len(peers), 1)
         peer = peers[0]
         self.assertEqual(peer.instance_id, "a1b2c3d4e5f6")
         self.assertEqual(peer.ipv6, "fe80::11:22ff:fe33:4455")
         self.assertEqual(peer.port, 8770)
-        self.assertEqual(peer.flags, DEFAULT_AIRDROP_FLAGS)
+        self.assertEqual(peer.flags, DEFAULT_SHARE_FLAGS)
 
     def test_announcement_nsec(self) -> None:
         pkt = build_service_announcement(
@@ -299,11 +299,11 @@ class TestMdns(unittest.TestCase):
         self.assertEqual(parsed.nsecs["alarm.local."], {TYPE_AAAA})
         self.assertEqual(parsed.nsecs["a1b2c3d4e5f6._airdrop._tcp.local."], {TYPE_TXT, TYPE_SRV})
         # the records the peers use are still all there
-        self.assertEqual(len(extract_airdrop_peers(parsed, ifname="awdl0")), 1)
+        self.assertEqual(len(extract_share_peers(parsed, ifname="awdl0")), 1)
 
     def test_source_hook_once_per_address(self) -> None:
         seen: list[str] = []
-        with mock.patch("aurora_airdrop.mdns.socket.if_nametoindex", return_value=13):
+        with mock.patch("aurora_awdl.mdns.socket.if_nametoindex", return_value=13):
             m = LinkLocalMdns("awdl0", on_source=seen.append)
         m._note_source(("fe80::200:5eff:fe00:3%awdl0", 5353, 0, 13))
         m._note_source(("fe80::200:5eff:fe00:3%awdl0", 5353, 0, 13))
@@ -312,19 +312,19 @@ class TestMdns(unittest.TestCase):
         self.assertEqual(seen, ["fe80::200:5eff:fe00:3", "fe80::200:5eff:fe00:2"])
 
     def test_ptr_query_and_qu_flag(self) -> None:
-        q = build_ptr_query(AIRDROP_SERVICE)
+        q = build_ptr_query(SHARE_SERVICE)
         parsed = parse_mdns_packet(q)
         self.assertIsNotNone(parsed)
         assert parsed is not None
         self.assertFalse(parsed.is_response)
-        self.assertEqual(parsed.questions, [(AIRDROP_SERVICE, 12)])
+        self.assertEqual(parsed.questions, [(SHARE_SERVICE, 12)])
         self.assertEqual(parsed.unicast_questions, [])
 
-        qu = build_ptr_query(AIRDROP_SERVICE, unicast_response=True)
+        qu = build_ptr_query(SHARE_SERVICE, unicast_response=True)
         parsed_qu = parse_mdns_packet(qu)
         self.assertIsNotNone(parsed_qu)
         assert parsed_qu is not None
-        self.assertEqual(parsed_qu.unicast_questions, [(AIRDROP_SERVICE, 12)])
+        self.assertEqual(parsed_qu.unicast_questions, [(SHARE_SERVICE, 12)])
 
         srv_q = build_record_query("abc._airdrop._tcp.local.", TYPE_SRV)
         parsed_srv = parse_mdns_packet(srv_q)
@@ -348,8 +348,8 @@ class TestMdns(unittest.TestCase):
         parsed = parse_mdns_packet(full)
         assert parsed is not None
         svc = "deadbeef1234._airdrop._tcp.local."
-        peers = extract_airdrop_peers(
-            parse_mdns_packet(build_ptr_query(AIRDROP_SERVICE)),  # type: ignore[arg-type]
+        peers = extract_share_peers(
+            parse_mdns_packet(build_ptr_query(SHARE_SERVICE)),  # type: ignore[arg-type]
             ifname="awdl0",
             known_hosts={"iphone-test.local.": "fe80::12:34ff:fe56:789a"},
             known_srvs={svc: ("iphone-test.local.", 8771)},
@@ -366,7 +366,7 @@ class TestArchive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src_file = root / "hello.txt"
-            src_file.write_text("aurora airdrop payload\n", encoding="utf-8")
+            src_file.write_text("aurora awdl payload\n", encoding="utf-8")
             src_dir = root / "photos"
             src_dir.mkdir()
             (src_dir / "shot.jpg").write_bytes(b"\xff\xd8\xff\xe0test")
@@ -375,15 +375,15 @@ class TestArchive(unittest.TestCase):
             self.assertEqual(uti_for_path(src_dir), "public.folder")
             self.assertEqual(uti_for_path(src_dir / "shot.jpg"), "public.jpeg")
 
-            blob = pack_airdrop_archive([src_file, src_dir])
+            blob = pack_share_archive([src_file, src_dir])
             dest = root / "out"
-            extracted = extract_airdrop_archive(blob, dest)
+            extracted = extract_share_archive(blob, dest)
             self.assertEqual(len(extracted), 2)
-            self.assertEqual((dest / "hello.txt").read_text(encoding="utf-8"), "aurora airdrop payload\n")
+            self.assertEqual((dest / "hello.txt").read_text(encoding="utf-8"), "aurora awdl payload\n")
             self.assertEqual((dest / "photos" / "shot.jpg").read_bytes(), b"\xff\xd8\xff\xe0test")
 
             # Second extraction into same directory preserves original via unique suffix.
-            extracted2 = extract_airdrop_archive(blob, dest)
+            extracted2 = extract_share_archive(blob, dest)
             self.assertEqual(len(extracted2), 2)
             self.assertTrue((dest / "hello-1.txt").exists())
 
@@ -399,7 +399,7 @@ class TestArchive(unittest.TestCase):
                 _write_odc_entry(gz, "TRAILER!!!", 0, 0, 0, b"")
             with tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaises(ValueError):
-                    extract_airdrop_archive(buf.getvalue(), Path(tmp))
+                    extract_share_archive(buf.getvalue(), Path(tmp))
 
 
     def test_framed_zlib_upload(self) -> None:
@@ -407,7 +407,7 @@ class TestArchive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "IMG_0001.HEIC").write_bytes(bytes(range(256)) * 300)
-            cpio = gzip.decompress(pack_airdrop_archive([root / "IMG_0001.HEIC"]))
+            cpio = gzip.decompress(pack_share_archive([root / "IMG_0001.HEIC"]))
             frames = [zlib.compress(p) for p in (cpio[:90], cpio[90:40000], cpio[40000:])]
             body = b"".join(len(f).to_bytes(4, "big") + f for f in frames)
             self.assertEqual(body[4:6], b"x\x9c")
@@ -415,7 +415,7 @@ class TestArchive(unittest.TestCase):
             stream = zlib.compress(cpio)  # one stream cut into frames also decodes
             split = b"".join(len(c).to_bytes(4, "big") + c for c in (stream[:7], stream[7:]))
             self.assertEqual(decode_upload_body(split), cpio)
-            out = extract_airdrop_archive(body, root / "out")
+            out = extract_share_archive(body, root / "out")
             self.assertEqual([p.name for p in out], ["IMG_0001.HEIC"])
             self.assertEqual(out[0].read_bytes(), (root / "IMG_0001.HEIC").read_bytes())
             with self.assertRaises(ValueError):
@@ -439,7 +439,7 @@ class TestArchive(unittest.TestCase):
                     + (0x80000000 | len(mid)).to_bytes(4, "big") + mid
                     + len(zlib.compress(tail)).to_bytes(4, "big") + zlib.compress(tail))
             self.assertEqual(decode_upload_body(body), cpio)
-            out = extract_airdrop_archive(body, root / "out")
+            out = extract_share_archive(body, root / "out")
             self.assertEqual([p.name for p in out], ["IMG_0002.JPG"])
             self.assertEqual(out[0].read_bytes(), photo)
             # our own framer stores what zlib cannot shrink, and decodes back
@@ -462,7 +462,7 @@ class TestArchive(unittest.TestCase):
             _write_odc_entry(raw, "./album/a.png", 7, stat.S_IFREG | 0o644, 0, b"png")
             _write_odc_entry(raw, "TRAILER!!!", 0, 0, 0, b"")
             dest = Path(tmp).resolve() / "out"
-            out = extract_airdrop_archive(zlib.compress(raw.getvalue()), dest)
+            out = extract_share_archive(zlib.compress(raw.getvalue()), dest)
             self.assertEqual(sorted(p.relative_to(dest).as_posix() for p in out),
                              ["IMG_0003-1.JPG", "IMG_0003.JPG", "album/a.png"])
             self.assertEqual(sorted(p.name for p in dest.iterdir()),
@@ -477,7 +477,7 @@ class TestArchive(unittest.TestCase):
 
         blob = member(b"./a.txt\0", b"hello", 0o100644) + member(b"TRAILER!!!\0", b"", 0)
         with tempfile.TemporaryDirectory() as tmp:
-            out = extract_airdrop_archive(zlib.compress(blob), Path(tmp))
+            out = extract_share_archive(zlib.compress(blob), Path(tmp))
             self.assertEqual([p.read_bytes() for p in out], [b"hello"])
 
     def test_boot_instance_id_is_stable(self) -> None:
@@ -523,7 +523,7 @@ class TestHttpsTransferLoopback(unittest.TestCase):
                 offers.append(offer)
                 return accept_flag
 
-            server = AirDropServer(
+            server = ShareServer(
                 bind_ipv6="::1",
                 port=0,
                 ifindex=0,
@@ -536,7 +536,7 @@ class TestHttpsTransferLoopback(unittest.TestCase):
             )
             server.start()
             try:
-                client = AirDropClient(
+                client = ShareClient(
                     ipv6="::1",
                     port=server.actual_port,
                     ifindex=0,
@@ -560,7 +560,7 @@ class TestHttpsTransferLoopback(unittest.TestCase):
                 )
 
                 # Verify chunked Transfer-Encoding with trailer headers on a keep-alive connection.
-                archive = pack_airdrop_archive([src])
+                archive = pack_share_archive([src])
                 chunked_body = (
                     f"{len(archive):x}\r\n".encode("ascii")
                     + archive
@@ -613,8 +613,8 @@ class PickByModelTests(unittest.TestCase):
 
     @staticmethod
     def _peer(iid, flags, ip):
-        from aurora_airdrop.mdns import AirDropPeer
-        return AirDropPeer(instance_id=iid, service_name=iid, host_name=iid + ".local.", ipv6=ip,
+        from aurora_awdl.mdns import SharePeer
+        return SharePeer(instance_id=iid, service_name=iid, host_name=iid + ".local.", ipv6=ip,
                            port=8770, flags=flags)
 
     def test_late_peer_and_flags_first(self):
@@ -640,9 +640,9 @@ class PickByModelTests(unittest.TestCase):
                 pass
 
         info = SimpleNamespace(name="awdl0", ifindex=13)
-        with mock.patch("aurora_airdrop.cli.AirDropClient", Client), \
-                mock.patch("aurora_airdrop.cli.ensure_peer_neighbor"), \
-                mock.patch("aurora_airdrop.cli.time.sleep"):
+        with mock.patch("aurora_awdl.cli.ShareClient", Client), \
+                mock.patch("aurora_awdl.cli.ensure_peer_neighbor"), \
+                mock.patch("aurora_awdl.cli.time.sleep"):
             got = _pick_by_model(info, [silent], "iPhone", "alarm", "MacBookAir", window=5.0,
                                  refresh=refresh)
         self.assertIs(got, phone)
@@ -659,7 +659,7 @@ class HostLabelTests(unittest.TestCase):
         a, b = host_label_for("random", "x"), host_label_for("random", "x")
         self.assertNotEqual(a, b)
         self.assertEqual(len(a), 36)
-        self.assertLessEqual(len(build_airdrop_service_tlvs("0123456789ab", a, 8770)), 220)
+        self.assertLessEqual(len(build_share_service_tlvs("0123456789ab", a, 8770)), 220)
 
     def test_options_parse(self) -> None:
         p = build_parser()
@@ -671,7 +671,7 @@ class HostLabelTests(unittest.TestCase):
 
 class LinkPeerTests(unittest.TestCase):
     def test_parse_awdl_link_peers(self) -> None:
-        from aurora_airdrop.awdl import parse_awdl_link_peers
+        from aurora_awdl.awdl import parse_awdl_link_peers
         text = ("02:00:5e:00:00:01 ring=27 sub=5860 comp=5860\n"
                 "seq 02:00:5e:00:00:02 age_ms=102 differs 149/128\n"
                 "seq 02:00:5e:00:00:04 age_ms=77345 differs 149/128\n"
@@ -683,9 +683,9 @@ class LinkPeerTests(unittest.TestCase):
 
 class QuietStartTests(unittest.TestCase):
     def test_skipped_when_up_or_zero(self) -> None:
-        with mock.patch("aurora_airdrop.awdl.interface_admin_up", return_value=True), \
-                mock.patch("aurora_airdrop.awdl.subprocess.run") as run, \
-                mock.patch("aurora_airdrop.awdl.time.sleep") as sleep:
+        with mock.patch("aurora_awdl.awdl.interface_admin_up", return_value=True), \
+                mock.patch("aurora_awdl.awdl.subprocess.run") as run, \
+                mock.patch("aurora_awdl.awdl.time.sleep") as sleep:
             self.assertFalse(quiet_start("awdl0", 20))
             self.assertFalse(quiet_start("awdl0", 0))
             run.assert_not_called()
@@ -693,16 +693,16 @@ class QuietStartTests(unittest.TestCase):
 
     def test_quiet_then_ipv6_on(self) -> None:
         order: list[str] = []
-        with mock.patch("aurora_airdrop.awdl.interface_admin_up", return_value=False), \
-                mock.patch("aurora_airdrop.awdl.clear_awdl_service_tlvs",
+        with mock.patch("aurora_awdl.awdl.interface_admin_up", return_value=False), \
+                mock.patch("aurora_awdl.awdl.clear_awdl_service_tlvs",
                            side_effect=lambda **_: order.append("clear")), \
-                mock.patch("aurora_airdrop.awdl.set_awdl_arpa",
+                mock.patch("aurora_awdl.awdl.set_awdl_arpa",
                            side_effect=lambda name, **_: order.append("arpa " + name)), \
-                mock.patch("aurora_airdrop.awdl._set_ipv6_disabled",
+                mock.patch("aurora_awdl.awdl._set_ipv6_disabled",
                            side_effect=lambda _i, d: order.append("v6 off" if d else "v6 on")), \
-                mock.patch("aurora_airdrop.awdl.subprocess.run",
+                mock.patch("aurora_awdl.awdl.subprocess.run",
                            side_effect=lambda *a, **k: order.append("up")), \
-                mock.patch("aurora_airdrop.awdl.time.sleep",
+                mock.patch("aurora_awdl.awdl.time.sleep",
                            side_effect=lambda s: order.append(f"sleep {s:g}")):
             self.assertTrue(quiet_start("awdl0", 20))
         self.assertEqual(order, ["clear", "arpa aurora", "v6 off", "up", "sleep 20", "v6 on"])
@@ -739,8 +739,8 @@ def _read_response(sock) -> bytes:
 class UploadStallTests(unittest.TestCase):
     """A sender that sends the whole archive and holds back the end chunk (J815 run 143609)."""
 
-    def _server(self, root: Path) -> AirDropServer:
-        server = AirDropServer(bind_ipv6="::1", port=0, ifindex=0, receive_dir=root / "recv",
+    def _server(self, root: Path) -> ShareServer:
+        server = ShareServer(bind_ipv6="::1", port=0, ifindex=0, receive_dir=root / "recv",
                                computer_name="R", cert_dir=root / "tls")
         server.start()
         return server
@@ -760,7 +760,7 @@ class UploadStallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "a.txt"
             src.write_bytes(os.urandom(3000))
-            body = frame_zlib(gzip.decompress(pack_airdrop_archive([src])))
+            body = frame_zlib(gzip.decompress(pack_share_archive([src])))
             self.assertTrue(upload_archive_complete(body))
             self.assertFalse(upload_archive_complete(body[:len(body) // 2]))
             self.assertFalse(upload_archive_complete(body[:-3]))
@@ -771,7 +771,7 @@ class UploadStallTests(unittest.TestCase):
             root = Path(tmp)
             src = root / "photo.bin"
             src.write_bytes(os.urandom(20000))
-            body = frame_zlib(gzip.decompress(pack_airdrop_archive([src])))
+            body = frame_zlib(gzip.decompress(pack_share_archive([src])))
             server = self._server(root)
             try:
                 sock = _tls_client(server.actual_port)
@@ -794,7 +794,7 @@ class UploadStallTests(unittest.TestCase):
             root = Path(tmp)
             src = root / "photo.bin"
             src.write_bytes(os.urandom(20000))
-            body = frame_zlib(gzip.decompress(pack_airdrop_archive([src])))
+            body = frame_zlib(gzip.decompress(pack_share_archive([src])))
             server = self._server(root)
             try:
                 sock = _tls_client(server.actual_port)
@@ -873,7 +873,7 @@ class QuicAdvertTests(unittest.TestCase):
                                          quic_port=63475)
         parsed = parse_mdns_packet(pkt)
         assert parsed is not None
-        self.assertEqual(len(extract_airdrop_peers(parsed, ifname="awdl0")), 1)
+        self.assertEqual(len(extract_share_peers(parsed, ifname="awdl0")), 1)
         q = "5c5cf453-1b7f-4246-b4b6-8cacd2996360._asquic._udp.local."
         srvs = {k.lower(): v for k, v in parsed.srvs.items()}
         self.assertIn(q, srvs)
@@ -881,8 +881,8 @@ class QuicAdvertTests(unittest.TestCase):
         self.assertEqual(srvs[q][1], 63475)
 
     def test_tlvs_with_asquic_fit(self) -> None:
-        plain = build_airdrop_service_tlvs(instance_id="a1b2c3d4e5f6", host_label="alarm", port=8770)
-        with_q = build_airdrop_service_tlvs(instance_id="a1b2c3d4e5f6", host_label="alarm", port=8770,
+        plain = build_share_service_tlvs(instance_id="a1b2c3d4e5f6", host_label="alarm", port=8770)
+        with_q = build_share_service_tlvs(instance_id="a1b2c3d4e5f6", host_label="alarm", port=8770,
                                             quic_instance="5C5CF453-1B7F-4246-B4B6-8CACD2996360")
         self.assertLessEqual(len(with_q), 220)
         self.assertTrue(with_q.startswith(plain))
@@ -891,14 +891,14 @@ class QuicAdvertTests(unittest.TestCase):
 
 class SessionWatchTests(unittest.TestCase):
     def _watch(self, status, slept, now):
-        from aurora_airdrop.awdl import SessionWatch
+        from aurora_awdl.awdl import SessionWatch
         calls = []
         w = SessionWatch(lambda: calls.append("clear"), lambda: calls.append("publish"), quiet=20.0,
                          read_status=lambda: status[0], slept=lambda: slept[0], now=lambda: now[0])
         return w, calls
 
     def test_counter(self) -> None:
-        from aurora_airdrop.awdl import awdl_status_counter
+        from aurora_awdl.awdl import awdl_status_counter
         self.assertEqual(awdl_status_counter("active=1 starts=3 svc_tlvs=135", "starts"), 3)
         self.assertIsNone(awdl_status_counter("active=1", "starts"))
         self.assertIsNone(awdl_status_counter(None, "starts"))
@@ -943,10 +943,10 @@ class SessionWatchTests(unittest.TestCase):
 
 class QuicTransferLoopback(unittest.TestCase):
     def test_send_over_http3(self) -> None:
-        from aurora_airdrop.quic import AirDropQuicServer, make_quic_client, quic_available
+        from aurora_awdl.quic import ShareQuicServer, make_quic_client, quic_available
         if not quic_available():
             self.skipTest("aioquic not installed")
-        from aurora_airdrop.http_proto import AirDropClient, generate_self_signed_cert
+        from aurora_awdl.http_proto import ShareClient, generate_self_signed_cert
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "q.bin"
@@ -956,10 +956,10 @@ class QuicTransferLoopback(unittest.TestCase):
             ctx = SimpleNamespace(computer_name="R", model_name="MacBookAir", receive_dir=root / "recv",
                                   ask_callback=lambda o: offers.append(o) or True, on_received=None,
                                   keep_failed_dir=None)
-            server = AirDropQuicServer("::1", "lo", 0, cert, key, ctx, log_dir=root / "h3")
+            server = ShareQuicServer("::1", "lo", 0, cert, key, ctx, log_dir=root / "h3")
             server.start()
             try:
-                cls = make_quic_client(AirDropClient, "lo")
+                cls = make_quic_client(ShareClient, "lo")
                 client = cls(ipv6="::1", port=server.actual_port, sender_name="S")
                 info = client.send_files([src])
                 self.assertEqual(info["ReceiverComputerName"], "R")
@@ -970,16 +970,16 @@ class QuicTransferLoopback(unittest.TestCase):
                 server.stop()
 
     def test_unended_request_is_kept(self) -> None:
-        from aurora_airdrop.quic import AirDropQuicServer, H3Session, quic_available
+        from aurora_awdl.quic import ShareQuicServer, H3Session, quic_available
         if not quic_available():
             self.skipTest("aioquic not installed")
-        from aurora_airdrop.http_proto import generate_self_signed_cert
+        from aurora_awdl.http_proto import generate_self_signed_cert
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cert, key = generate_self_signed_cert(root / "tls", "R")
             ctx = SimpleNamespace(computer_name="R", model_name="MacBookAir", receive_dir=root / "recv",
                                   ask_callback=lambda o: True, on_received=None, keep_failed_dir=None)
-            server = AirDropQuicServer("::1", "lo", 0, cert, key, ctx, log_dir=root / "h3")
+            server = ShareQuicServer("::1", "lo", 0, cert, key, ctx, log_dir=root / "h3")
             server.start()
             try:
                 sess = H3Session("::1", "lo", server.actual_port)

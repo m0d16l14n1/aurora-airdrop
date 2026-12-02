@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""AirDrop over QUIC (HTTP/3, ALPN "h3"), the transport Apple receivers use between themselves.
+"""AWDL over QUIC (HTTP/3, ALPN "h3"), the transport Apple receivers use between themselves.
 
 What is known from macOS's own traces on this machine (2026-11-27, an iPhone sending to it):
 - the receiver advertises "<UUID>._asquic._udp.local" (empty TXT) next to its _airdrop._tcp
@@ -56,7 +56,7 @@ def quic_available() -> bool:
 
 
 class _Headers(dict):
-    """Case-insensitive get() over HTTP/3 headers, as airdrop_response expects."""
+    """Case-insensitive get() over HTTP/3 headers, as share_response expects."""
 
     def get(self, key, default=None):  # type: ignore[override]
         return super().get(key.lower(), default)
@@ -73,8 +73,8 @@ class _Request:
         self.started = time.monotonic()
 
 
-class _AirDropH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
-    ctx = None  # set on a subclass: the receiver context (see airdrop_response)
+class _ShareH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
+    ctx = None  # set on a subclass: the receiver context (see share_response)
     log_dir: Optional[Path] = None
 
     def __init__(self, *args, **kwargs) -> None:
@@ -140,9 +140,9 @@ class _AirDropH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
         self._keep(stream_id, hdrs, bytes(req.body))
         status, payload = 404, None
         if method == "POST" and self.ctx is not None:
-            from .http_proto import airdrop_response
+            from .http_proto import share_response
             try:
-                status, payload = airdrop_response(self.ctx, path, hdrs, bytes(req.body),
+                status, payload = share_response(self.ctx, path, hdrs, bytes(req.body),
                                                    self._peer_addr(), how="h3",
                                                    took=time.monotonic() - req.started)
             except Exception as exc:
@@ -177,8 +177,8 @@ class _AirDropH3Server(QuicConnectionProtocol):  # type: ignore[misc,valid-type]
             LOG.debug("could not keep the HTTP/3 request: %s", exc)
 
 
-class AirDropQuicServer:
-    """HTTP/3 AirDrop receiver on its own thread and asyncio loop."""
+class ShareQuicServer:
+    """HTTP/3 AWDL receiver on its own thread and asyncio loop."""
 
     def __init__(self, bind_ipv6: str, ifname: str, port: int, cert_path: Path, key_path: Path,
                  ctx, log_dir: Optional[Path] = None) -> None:
@@ -196,7 +196,7 @@ class AirDropQuicServer:
         self._error: Optional[BaseException] = None
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="airdrop-h3", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="awdl-h3", daemon=True)
         self._thread.start()
         self._ready.wait(10)
         if self._error is not None:
@@ -206,7 +206,7 @@ class AirDropQuicServer:
         loop = asyncio.new_event_loop()
         self._loop = loop
         asyncio.set_event_loop(loop)
-        proto = type("_Bound", (_AirDropH3Server,), {"ctx": self.ctx, "log_dir": self.log_dir})
+        proto = type("_Bound", (_ShareH3Server,), {"ctx": self.ctx, "log_dir": self.log_dir})
         try:
             config = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN,
                                        max_datagram_frame_size=65536)
@@ -333,7 +333,7 @@ class H3Session:
         self.ipv6, self.port = ipv6, port
         self.host = f"{ipv6}%{ifname}" if ipv6.startswith("fe80") else ipv6
         self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, name="airdrop-h3-client",
+        self._thread = threading.Thread(target=self._loop.run_forever, name="awdl-h3-client",
                                         daemon=True)
         self._thread.start()
         self._client: Optional[_H3Client] = None
@@ -378,9 +378,9 @@ class H3Session:
 
 
 def make_quic_client(base_cls, ifname: str):
-    """An AirDropClient subclass whose requests go over HTTP/3 instead of HTTPS."""
+    """A ShareClient subclass whose requests go over HTTP/3 instead of HTTPS."""
 
-    class QuicAirDropClient(base_cls):
+    class QuicShareClient(base_cls):
         def _session(self) -> H3Session:
             sess = getattr(self, "_h3", None)
             if sess is None:
@@ -405,4 +405,4 @@ def make_quic_client(base_cls, ifname: str):
             status, _h, _d = self._session().post(path, body, hdrs, timeout)
             return status
 
-    return QuicAirDropClient
+    return QuicShareClient
