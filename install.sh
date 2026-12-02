@@ -87,6 +87,7 @@ if [ "$DEPS" = yes ]; then
     pacman -S --needed --noconfirm python python-gobject gtk4 libadwaita iproute2 openssl bluez-utils polkit \
       || warn "pacman could not install everything"
   elif command -v apt-get >/dev/null; then
+    apt-get update -qq || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-gi gir1.2-gtk-4.0 \
       gir1.2-adw-1 iproute2 openssl bluez polkitd || warn "apt-get could not install everything"
   elif command -v dnf >/dev/null; then
