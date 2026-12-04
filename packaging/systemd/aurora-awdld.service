@@ -1,7 +1,11 @@
 [Unit]
 Description=AWDL file sharing (aurora-awdld)
 Documentation=https://github.com/m0d16l14n1/aurora-awdl
-After=network.target bluetooth.service
+# Started by awdl0 itself (see [Install]): the Wi-Fi driver registers it seconds after multi-user.target can
+# already be reached, so a boot-time start would find no interface and skip. BindsTo stops the service when
+# the interface goes away (driver reload) and the device's Wants starts it again when it is back.
+BindsTo=sys-subsystem-net-devices-awdl0.device
+After=network.target bluetooth.service sys-subsystem-net-devices-awdl0.device
 # Only where the Wi-Fi driver gives an AWDL interface
 ConditionPathExists=/sys/class/net/awdl0
 
@@ -26,4 +30,4 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_BLUETOOTH AF_PACK
 SystemCallArchitectures=native
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=sys-subsystem-net-devices-awdl0.device

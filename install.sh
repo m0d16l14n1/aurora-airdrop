@@ -153,7 +153,7 @@ as_user systemctl --user disable --now aurora-awdl.service
 pkill -INT -f 'aurora[-_](airdrop|awdl)(\.cli)? .*receive' 2>/dev/null || true
 
 if have_systemd; then
-  systemctl enable aurora-awdld.service >/dev/null 2>&1 || true
+  systemctl reenable aurora-awdld.service >/dev/null 2>&1 || true
   if [ -e /sys/class/net/awdl0 ]; then
     systemctl restart aurora-awdld.service
   else
