@@ -28,11 +28,14 @@ import sys
 import time
 from typing import Optional
 
+import math
+
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+gi.require_version("Gsk", "4.0")
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
 
 APP_ID = "org.aurora.Awdl"
 BUS_NAME = "org.aurora.Awdl1"
@@ -63,6 +66,7 @@ CSS = b"""
 .awdl-avatar.busy { background: alpha(@accent_bg_color, 0.35); }
 .awdl-tile-state { font-size: smaller; }
 .awdl-radar { color: @accent_color; }
+.awdl-ring { color: @accent_color; }
 """
 
 
@@ -129,6 +133,46 @@ class Backend:
         return out.unpack() if out is not None else None
 
 
+class ProgressRing(Gtk.Widget):
+    """A thin ring around the avatar that fills clockwise from the top, in the accent colour."""
+
+    WIDTH = 3.0
+
+    def __init__(self) -> None:
+        super().__init__(visible=False, can_target=False)
+        self.add_css_class("awdl-ring")
+        self.fraction = 0.0
+
+    def set_fraction(self, fraction: float) -> None:
+        fraction = min(max(fraction, 0.0), 1.0)
+        if fraction != self.fraction:
+            self.fraction = fraction
+            self.queue_draw()
+
+    def do_snapshot(self, snapshot) -> None:
+        w, h = self.get_width(), self.get_height()
+        r = min(w, h) / 2 - self.WIDTH / 2
+        cx, cy = w / 2, h / 2
+        color = self.get_color()
+        track = color.copy()
+        track.alpha *= 0.2
+        stroke = Gsk.Stroke.new(self.WIDTH)
+        stroke.set_line_cap(Gsk.LineCap.ROUND)
+        circle = Gsk.PathBuilder.new()
+        circle.add_circle(Graphene.Point().init(cx, cy), r)
+        snapshot.append_stroke(circle.to_path(), stroke, track)
+        if self.fraction <= 0:
+            return
+        arc = Gsk.PathBuilder.new()
+        if self.fraction >= 0.999:
+            arc.add_circle(Graphene.Point().init(cx, cy), r)
+        else:
+            end = -math.pi / 2 + 2 * math.pi * self.fraction
+            arc.move_to(cx, cy - r)
+            arc.svg_arc_to(r, r, 0, self.fraction > 0.5, True, cx + r * math.cos(end), cy + r * math.sin(end))
+        snapshot.append_stroke(arc.to_path(), stroke, color)
+
+
 class DeviceTile(Gtk.Box):
     """One nearby device: avatar, name, state. Click to send, or drop files on it."""
 
@@ -138,13 +182,15 @@ class DeviceTile(Gtk.Box):
         self.add_css_class("awdl-tile")
         self.set_size_request(112, -1)
         self.overlay = Gtk.Overlay()
-        self.avatar = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        # The ring sits in a 4 px margin around the 64 px avatar, so the layout never shifts.
+        self.avatar = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
+                              margin_top=4, margin_bottom=4, margin_start=4, margin_end=4)
         self.avatar.add_css_class("awdl-avatar")
         self.icon = Gtk.Image(pixel_size=32, hexpand=True,
                               halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
         self.avatar.append(self.icon)
         self.overlay.set_child(self.avatar)
-        self.ring = Gtk.ProgressBar(visible=False, valign=Gtk.Align.END, margin_start=8, margin_end=8)
+        self.ring = ProgressRing()
         self.overlay.add_overlay(self.ring)
         self.overlay.set_halign(Gtk.Align.CENTER)
         self.append(self.overlay)
